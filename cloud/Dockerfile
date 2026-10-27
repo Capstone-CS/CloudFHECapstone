@@ -5,8 +5,8 @@ FROM python:3.14-slim
 # Set the working directory inside the container
 WORKDIR /app
 
-# Install Flask
-RUN pip install --no-cache-dir "flask>=3.1,<4"
+# Install Flask and TenSEAL
+RUN pip install --no-cache-dir flask tenseal==0.3.18
 
 # Copy our cloud application into the container
 COPY app.py .
