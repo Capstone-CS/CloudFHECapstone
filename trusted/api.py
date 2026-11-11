@@ -207,26 +207,50 @@ def cloud_store_ciphertext(ciphertext_b64: str) -> str:
     return response.json()["data_id"]
 
 
-def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> str:
+def cloud_compute_sum(data_id: str, public_context_b64: str) -> str:
     """
-    Ask the Docker cloud to compute the encrypted average of stored loan amounts.
+    Ask the Docker cloud to compute the encrypted sum of stored values.
 
-    The cloud performs: encrypted_sum * (1.0 / count)
-
-    Note: Feature 3 will move the division to the trusted side. At that point
-    this function will be replaced by a cloud_compute_sum() call.
+    The cloud performs encrypted summation only: encrypted_vector.sum()
+    No loan count or division occurs on the cloud.
 
     Args:
         data_id: UUID of the stored ciphertext.
-        count: Number of values encrypted in the ciphertext vector.
         public_context_b64: Base64-encoded public CKKS context.
 
     Returns:
-        Base64-encoded ciphertext of the encrypted average.
+        Base64-encoded ciphertext of the encrypted sum.
 
     Raises:
         requests.RequestException: If the cloud is unreachable.
         ValueError: If the cloud returns an error response.
+    """
+    response = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={
+            "data_id": data_id,
+            "public_context": public_context_b64,
+        },
+        timeout=120,
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if "error" in result:
+        raise ValueError(f"Cloud computation error: {result['error']}")
+
+    return result["ciphertext"]  # base64 string
+
+
+def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> str:
+    """
+    [Legacy] Ask the Docker cloud to compute the encrypted average.
+
+    Retained for backward compatibility with older tests. In Feature 3,
+    production code uses cloud_compute_sum() and performs division on the
+    trusted side.
+
+    The cloud performs: encrypted_sum * (1.0 / count)
     """
     response = requests.post(
         f"{CLOUD_URL}/api/compute/average",
@@ -252,29 +276,36 @@ def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> 
 
 def calculate_fhe_average(loan_amounts: list[float]) -> float:
     """
-    Calculate the average loan amount using FHE.
+    Calculate the average loan amount using FHE with trusted-side averaging.
 
-    Workflow:
-      1. Encrypt loan amounts via the FHE service
-      2. Upload ciphertext to the Docker cloud
-      3. Fetch the public context from the FHE service
-      4. Request encrypted average computation from the cloud
-      5. Decrypt the encrypted result via the FHE service
-      6. Return the first (scalar) value of the decrypted result
+    Workflow (Feature 3):
+      1. Retain the loan count in the trusted environment
+      2. Encrypt loan amounts via the FHE service (port 5002)
+      3. Upload ciphertext to the Docker cloud (port 5000)
+      4. Fetch the public context from the FHE service (no secret key)
+      5. Request encrypted summation from the cloud (no count sent to cloud)
+      6. Decrypt the encrypted sum via the FHE service
+      7. Divide the decrypted sum by the plaintext loan count in the trusted backend
+      8. Return the final average as a float
 
-    The secret key remains isolated within the FHE Processing Service
-    at all times. The cloud only sees ciphertext and a public context.
+    The secret key remains isolated within the FHE Processing Service.
+    The cloud performs ONLY encrypted summation and never receives the
+    loan count or secret key.
 
     Args:
         loan_amounts: Non-empty list of plaintext loan amounts.
 
     Returns:
-        The decrypted average loan amount as a float.
+        The average loan amount as a float (trusted-side division).
 
     Raises:
-        requests.RequestException: On communication failure with FHE service or cloud.
-        ValueError: On computation or serialization error.
+        ValueError: If loan_amounts is empty or computation fails.
+        requests.RequestException: On communication failure with services.
     """
+    count = len(loan_amounts)
+    if count == 0:
+        raise ValueError("Cannot calculate average of an empty loan list")
+
     # Step 1: Encrypt via FHE service
     ciphertext_b64 = fhe_encrypt(loan_amounts)
 
@@ -284,18 +315,18 @@ def calculate_fhe_average(loan_amounts: list[float]) -> float:
     # Step 3: Get public context from FHE service (no secret key)
     public_context_b64 = fhe_public_context()
 
-    # Step 4: Ask cloud to compute encrypted average
-    result_ciphertext_b64 = cloud_compute_average(
+    # Step 4: Ask cloud to compute encrypted SUM ONLY (count is NOT sent to cloud)
+    sum_ciphertext_b64 = cloud_compute_sum(
         data_id=data_id,
-        count=len(loan_amounts),
         public_context_b64=public_context_b64,
     )
 
-    # Step 5: Decrypt result via FHE service
-    decrypted_values = fhe_decrypt(result_ciphertext_b64)
+    # Step 5: Decrypt encrypted sum via FHE service
+    decrypted_values = fhe_decrypt(sum_ciphertext_b64)
+    decrypted_sum = decrypted_values[0]
 
-    # Step 6: Return the scalar average (first element of the decrypted vector)
-    return float(decrypted_values[0])
+    # Step 6: Trusted-side division by plaintext loan count
+    return float(decrypted_sum / count)
 
 
 # ---------------------------------------------------------------------------

@@ -207,6 +207,93 @@ def test_cloud_health():
     return FAIL, f"Unexpected response: {r.text}"
 
 
+def test_cloud_sum_endpoint():
+    """Cloud computes encrypted sum without requiring count (Feature 3)."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    if not _check_service(CLOUD_URL):
+        return SKIP, "Docker cloud not running"
+
+    # Encrypt 3 values via FHE service
+    values = [100.0, 200.0, 300.0]
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=30)
+    if not enc_r.ok:
+        return FAIL, f"Encryption failed: {enc_r.text}"
+    ct_b64 = enc_r.json()["ciphertext"]
+
+    # Upload to cloud
+    up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": ct_b64}, timeout=30)
+    if not up_r.ok:
+        return FAIL, f"Cloud upload failed: {up_r.text}"
+    data_id = up_r.json()["data_id"]
+
+    # Get public context
+    ctx_r = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10)
+    if not ctx_r.ok:
+        return FAIL, f"Public context fetch failed: {ctx_r.text}"
+    public_ctx_b64 = ctx_r.json()["public_context"]
+
+    # Request compute sum — NOTICE: no count parameter sent!
+    sum_r = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={"data_id": data_id, "public_context": public_ctx_b64},
+        timeout=120,
+    )
+    if not sum_r.ok:
+        return FAIL, f"Cloud sum computation failed: {sum_r.text}"
+
+    resp_json = sum_r.json()
+    if resp_json.get("operation") != "sum":
+        return FAIL, f"Expected operation 'sum', got: {resp_json.get('operation')}"
+    if not resp_json.get("ciphertext"):
+        return FAIL, "Response missing ciphertext"
+
+    # Decrypt sum via FHE service
+    dec_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": resp_json["ciphertext"]},
+        timeout=30,
+    )
+    if not dec_r.ok:
+        return FAIL, f"Decryption failed: {dec_r.text}"
+    decrypted_sum = dec_r.json()["values"][0]
+
+    expected_sum = sum(values)
+    diff = abs(decrypted_sum - expected_sum)
+    if diff > 0.01:
+        return FAIL, f"Decrypted sum ${decrypted_sum:.4f} differs from expected ${expected_sum:.4f} by ${diff:.4f}"
+
+    return PASS, f"Expected sum: {expected_sum}, Decrypted: {decrypted_sum:.4f}, Diff: ${diff:.6f}"
+
+
+def test_cloud_sum_rejects_private_context():
+    """Cloud /api/compute/sum rejects a context containing the secret key."""
+    if not _check_service(CLOUD_URL):
+        return SKIP, "Docker cloud not running"
+
+    ctx = ts.context(ts.SCHEME_TYPE.CKKS, 8192, [60, 45, 45, 60])
+    ctx.global_scale = 2 ** 45
+    private_ctx_b64 = base64.b64encode(
+        ctx.serialize(save_secret_key=True)
+    ).decode("ascii")
+
+    encrypted = ts.ckks_vector(ctx, [1.0, 2.0])
+    ct_b64 = base64.b64encode(encrypted.serialize()).decode("ascii")
+    up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": ct_b64}, timeout=10)
+    if not up_r.ok:
+        return FAIL, f"Could not upload test ciphertext: {up_r.text}"
+    data_id = up_r.json()["data_id"]
+
+    r = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={"data_id": data_id, "public_context": private_ctx_b64},
+        timeout=30,
+    )
+    if r.status_code == 400 and "private" in r.json().get("error", "").lower():
+        return PASS, "Cloud sum endpoint correctly rejected private context with 400"
+    return FAIL, f"Expected 400 rejection, got {r.status_code}: {r.text}"
+
+
 def test_cloud_rejects_private_context():
     """
     Cloud rejects a context that contains the secret key.
@@ -248,24 +335,21 @@ def test_cloud_rejects_private_context():
 # Tests — End-to-end architecture (FHE service + cloud, no DB needed)
 # ---------------------------------------------------------------------------
 
-def test_e2e_average_no_db():
+def test_e2e_trusted_side_average_13_loans():
     """
-    End-to-end average calculation using the FHE service and cloud,
-    with known synthetic values (no PostgreSQL required).
-
-    Uses the same values as test_average.py would use for active loans.
-    This verifies the new architecture (FHE service → cloud → FHE service)
-    produces accurate results.
+    End-to-end Feature 3 test: Trusted-side averaging of 13 synthetic loans.
+    Cloud computes encrypted SUM ONLY; division occurs on the trusted side.
+    Compares accuracy against legacy cloud-side division.
     """
     if not _check_service(FHE_SERVICE_URL):
         return SKIP, "FHE service not running"
     if not _check_service(CLOUD_URL):
         return SKIP, "Docker cloud not running"
 
-    # Synthetic test data — representative financial values
     values = [28500.0, 8000.0, 22000.0, 285000.0, 42000.0, 12000.0,
               35000.0, 19500.0, 375000.0, 30000.0, 245000.0, 33500.0, 10000.0]
-    expected_average = sum(values) / len(values)
+    count = len(values)
+    expected_average = sum(values) / count
 
     # 1. Encrypt via FHE service
     enc_r = requests.post(
@@ -289,37 +373,121 @@ def test_e2e_average_no_db():
         return FAIL, f"Public context fetch failed: {ctx_r.text}"
     public_ctx_b64 = ctx_r.json()["public_context"]
 
-    # 4. Cloud computes encrypted average
-    compute_r = requests.post(
-        f"{CLOUD_URL}/api/compute/average",
-        json={"data_id": data_id, "count": len(values), "public_context": public_ctx_b64},
+    # 4. Feature 3: Cloud computes encrypted SUM ONLY (no count sent)
+    sum_r = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={"data_id": data_id, "public_context": public_ctx_b64},
         timeout=120,
     )
-    if not compute_r.ok:
-        return FAIL, f"Cloud computation failed: {compute_r.text}"
-    result_ct_b64 = compute_r.json()["ciphertext"]
+    if not sum_r.ok:
+        return FAIL, f"Cloud sum failed: {sum_r.text}"
+    sum_ct_b64 = sum_r.json()["ciphertext"]
 
-    # 5. Decrypt via FHE service
+    # 5. Decrypt sum via FHE service
     dec_r = requests.post(
-        f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": result_ct_b64}, timeout=30
+        f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": sum_ct_b64}, timeout=30
     )
     if not dec_r.ok:
         return FAIL, f"Decryption failed: {dec_r.text}"
-    fhe_average = dec_r.json()["values"][0]
+    decrypted_sum = dec_r.json()["values"][0]
 
-    # 6. Accuracy check
-    diff = abs(fhe_average - expected_average)
-    tolerance = 0.01
+    # 6. Trusted-side division by loan count
+    new_fhe_average = decrypted_sum / count
+    new_diff = abs(new_fhe_average - expected_average)
+
+    # 7. Legacy cloud-side average for comparison (Feature 1 baseline)
+    legacy_diff_str = "N/A"
+    try:
+        leg_r = requests.post(
+            f"{CLOUD_URL}/api/compute/average",
+            json={"data_id": data_id, "count": count, "public_context": public_ctx_b64},
+            timeout=120,
+        )
+        if leg_r.ok:
+            dec_leg = requests.post(
+                f"{FHE_SERVICE_URL}/fhe/decrypt",
+                json={"ciphertext": leg_r.json()["ciphertext"]},
+                timeout=30,
+            )
+            if dec_leg.ok:
+                legacy_avg = dec_leg.json()["values"][0]
+                legacy_diff = abs(legacy_avg - expected_average)
+                legacy_diff_str = f"${legacy_diff:.8f}"
+    except Exception:
+        pass
 
     detail = (
-        f"Plaintext avg: ${expected_average:.8f} | "
-        f"FHE avg: ${fhe_average:.8f} | "
-        f"Diff: ${diff:.8f}"
+        f"Plaintext: ${expected_average:.8f} | "
+        f"New (trusted): ${new_fhe_average:.8f} (err: ${new_diff:.8f}) | "
+        f"Old (cloud): err: {legacy_diff_str}"
     )
 
-    if diff <= tolerance:
+    if new_diff <= 0.01:
         return PASS, detail
-    return FAIL, f"Error ${diff:.8f} exceeds ${tolerance:.2f} tolerance. {detail}"
+    return FAIL, f"Error ${new_diff:.8f} exceeds $0.01 tolerance. {detail}"
+
+
+def test_e2e_single_loan_average():
+    """Verify trusted-side averaging with a single loan (count = 1)."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    if not _check_service(CLOUD_URL):
+        return SKIP, "Docker cloud not running"
+
+    values = [42500.0]
+    expected_average = values[0]
+
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=30)
+    if not enc_r.ok:
+        return FAIL, f"Encryption failed: {enc_r.text}"
+
+    up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
+    if not up_r.ok:
+        return FAIL, f"Cloud upload failed: {up_r.text}"
+
+    ctx_r = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10)
+    if not ctx_r.ok:
+        return FAIL, f"Public context fetch failed: {ctx_r.text}"
+
+    sum_r = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={"data_id": up_r.json()["data_id"], "public_context": ctx_r.json()["public_context"]},
+        timeout=60,
+    )
+    if not sum_r.ok:
+        return FAIL, f"Cloud sum failed: {sum_r.text}"
+
+    dec_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": sum_r.json()["ciphertext"]},
+        timeout=30,
+    )
+    if not dec_r.ok:
+        return FAIL, f"Decryption failed: {dec_r.text}"
+
+    decrypted_sum = dec_r.json()["values"][0]
+    calculated_average = decrypted_sum / 1
+    diff = abs(calculated_average - expected_average)
+
+    if diff < 0.01:
+        return PASS, f"Expected: ${expected_average:.2f}, Decrypted: ${calculated_average:.4f}, Diff: ${diff:.6f}"
+    return FAIL, f"Single loan average error ${diff:.4f} exceeds tolerance"
+
+
+def test_calculate_fhe_average_empty_dataset():
+    """calculate_fhe_average raises ValueError when loan list is empty."""
+    import os
+    os.environ["DB_PASSWORD"] = "testpass"
+    from trusted.api import calculate_fhe_average
+    try:
+        calculate_fhe_average([])
+        return FAIL, "Expected ValueError on empty list, but no exception was raised"
+    except ValueError as exc:
+        if "empty" in str(exc).lower():
+            return PASS, f"Correctly raised ValueError: {exc}"
+        return FAIL, f"Unexpected ValueError message: {exc}"
+    except Exception as exc:
+        return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +584,7 @@ def test_backend_missing_json_body():
 def main():
     print()
     print("=" * 60)
-    print("  Feature 1 — FHE Service Refactor Tests")
+    print("  Feature 1 & Feature 3 — FHE & Trusted-Side Averaging Tests")
     print("=" * 60)
 
     sections = [
@@ -432,10 +600,14 @@ def main():
         ]),
         ("Docker Cloud API (port 5000)", [
             ("Health check", test_cloud_health),
-            ("Reject private context", test_cloud_rejects_private_context),
+            ("Reject private context on /average", test_cloud_rejects_private_context),
+            ("Encrypted sum computation (Feature 3)", test_cloud_sum_endpoint),
+            ("Reject private context on /sum (Feature 3)", test_cloud_sum_rejects_private_context),
         ]),
-        ("End-to-End: FHE Service + Cloud (no DB)", [
-            ("Average of 13 synthetic loans", test_e2e_average_no_db),
+        ("End-to-End: Trusted-Side Averaging (no DB)", [
+            ("Feature 3: Trusted-side avg 13 loans (sum + trusted div)", test_e2e_trusted_side_average_13_loans),
+            ("Feature 3: Single-loan average (count = 1)", test_e2e_single_loan_average),
+            ("Feature 3: Empty dataset handling (ValueError)", test_calculate_fhe_average_empty_dataset),
         ]),
         ("Backend API (port 5001 — requires all services + DB)", [
             ("Backend reachable", test_backend_health_reachable),
