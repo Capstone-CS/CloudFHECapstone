@@ -1,31 +1,83 @@
 
+"""
+Trusted Backend API — Port 5001
+
+Responsibilities:
+  - Receives analytics requests from the frontend (or test clients)
+  - Validates input and retrieves loan data from PostgreSQL
+  - Coordinates the analytics workflow:
+      1. Fetches plaintext loan values from the database
+      2. Sends plaintext values to the FHE Processing Service for encryption
+      3. Forwards ciphertext to the Docker Cloud API
+      4. Requests encrypted computation from the Docker Cloud API
+      5. Sends the encrypted result to the FHE Processing Service for decryption
+      6. Performs any plaintext post-processing (e.g., computing averages)
+      7. Returns the final JSON result to the caller
+  - Does NOT import or use TenSEAL — all cryptographic operations are
+    delegated to the FHE Processing Service (port 5002)
+  - Does NOT send the secret key or plaintext loan values to the cloud
+
+Communication:
+  - Frontend / test clients  →  this service  (port 5001)
+  - This service  →  FHE Processing Service   (port 5002, localhost only)
+  - This service  →  Docker Cloud API          (port 5000)
+"""
+
 import base64
+import os
 from getpass import getpass
 
 import psycopg
 import requests
-import tenseal as ts
 from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
+# ---------------------------------------------------------------------------
+# Service URLs
+# ---------------------------------------------------------------------------
+
+# FHE Processing Service — always localhost, port 5002
+FHE_SERVICE_URL = "http://127.0.0.1:5002"
+
+# Docker Cloud API — localhost port-forwarded from the container
 CLOUD_URL = "http://127.0.0.1:5000"
 
-# Temporary local development authentication
-db_password = getpass("Enter PostgreSQL password: ")
+# ---------------------------------------------------------------------------
+# Database configuration
+#
+# Prefer the DB_PASSWORD environment variable for automated testing and
+# scripted startup. Fall back to an interactive prompt for local development.
+# Never commit credentials to version control.
+# ---------------------------------------------------------------------------
+db_password = os.environ.get("DB_PASSWORD") or getpass("Enter PostgreSQL password: ")
 
 
 def connect_db():
+    """Open and return a PostgreSQL connection."""
     return psycopg.connect(
         host="localhost",
         port=5432,
         dbname="Capstone",
         user="postgres",
-        password=db_password
+        password=db_password,
     )
 
 
-def get_loan_amounts(status):
+# ---------------------------------------------------------------------------
+# Database queries
+# ---------------------------------------------------------------------------
+
+def get_loan_amounts(status: str) -> list[float]:
+    """
+    Return loan_amount values for loans matching the given status.
+
+    Args:
+        status: 'active', 'closed', or 'all' (already validated by caller).
+
+    Returns:
+        A list of floats. May be empty if no matching loans exist.
+    """
     with connect_db() as connection:
         with connection.cursor() as cursor:
             cursor.execute("""
@@ -38,86 +90,229 @@ def get_loan_amounts(status):
                   )
                 ORDER BY loan_id;
             """, (status, status))
-
             rows = cursor.fetchall()
 
     return [float(row[0]) for row in rows]
 
 
-def encode_bytes(data):
-    return base64.b64encode(data).decode("ascii")
+# ---------------------------------------------------------------------------
+# FHE Service helpers
+#
+# These functions call the local FHE Processing Service (port 5002).
+# They handle serialization so the rest of the code works with plain
+# Python values and base64 strings.
+# ---------------------------------------------------------------------------
 
+def fhe_encrypt(values: list[float]) -> str:
+    """
+    Encrypt a list of floats via the FHE Processing Service.
 
-def calculate_fhe_average(loan_amounts):
-    # 1. Create the trusted encryption context
-    context = ts.context(
-        ts.SCHEME_TYPE.CKKS,
-        poly_modulus_degree=8192,
-        coeff_mod_bit_sizes=[60, 45, 45, 60]
+    Args:
+        values: Plaintext financial values to encrypt.
+
+    Returns:
+        A base64-encoded ciphertext string.
+
+    Raises:
+        requests.RequestException: If the FHE service is unreachable.
+        ValueError: If the service returns an error response.
+    """
+    response = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": values},
+        timeout=60,
     )
+    response.raise_for_status()
+    result = response.json()
 
-    context.global_scale = 2**45
-    context.generate_galois_keys()
+    if "error" in result:
+        raise ValueError(f"FHE encryption error: {result['error']}")
 
-    # 2. Encrypt the loan amounts locally
-    encrypted_loans = ts.ckks_vector(
-        context,
-        loan_amounts
+    return result["ciphertext"]  # base64 string
+
+
+def fhe_decrypt(ciphertext_b64: str) -> list[float]:
+    """
+    Decrypt a ciphertext via the FHE Processing Service.
+
+    Args:
+        ciphertext_b64: Base64-encoded ciphertext returned by the cloud.
+
+    Returns:
+        A list of decrypted float values.
+
+    Raises:
+        requests.RequestException: If the FHE service is unreachable.
+        ValueError: If the service returns an error response.
+    """
+    response = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": ciphertext_b64},
+        timeout=60,
     )
+    response.raise_for_status()
+    result = response.json()
 
-    # 3. Upload ciphertext to Docker
-    upload_response = requests.post(
+    if "error" in result:
+        raise ValueError(f"FHE decryption error: {result['error']}")
+
+    return result["values"]  # list of floats
+
+
+def fhe_public_context() -> str:
+    """
+    Fetch the public CKKS context (no secret key) from the FHE service.
+
+    Returns:
+        A base64-encoded public context string, ready to send to the cloud.
+
+    Raises:
+        requests.RequestException: If the FHE service is unreachable.
+    """
+    response = requests.get(
+        f"{FHE_SERVICE_URL}/fhe/public-context",
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json()["public_context"]  # base64 string
+
+
+# ---------------------------------------------------------------------------
+# Cloud helpers
+#
+# These functions communicate with the Docker Cloud API (port 5000).
+# The backend API is the only component that talks to the cloud — the
+# FHE service has no cloud connection.
+# ---------------------------------------------------------------------------
+
+def cloud_store_ciphertext(ciphertext_b64: str) -> str:
+    """
+    Upload a ciphertext to the Docker cloud.
+
+    Args:
+        ciphertext_b64: Base64-encoded ciphertext.
+
+    Returns:
+        A UUID string (data_id) identifying the stored ciphertext.
+
+    Raises:
+        requests.RequestException: If the cloud is unreachable.
+    """
+    response = requests.post(
         f"{CLOUD_URL}/api/encrypted-data",
-        json={
-            "ciphertext": encode_bytes(
-                encrypted_loans.serialize()
-            )
-        },
-        timeout=60
+        json={"ciphertext": ciphertext_b64},
+        timeout=60,
     )
+    response.raise_for_status()
+    return response.json()["data_id"]
 
-    upload_response.raise_for_status()
-    data_id = upload_response.json()["data_id"]
 
-    # 4. Export context WITHOUT the secret key
-    public_context = context.serialize(
-        save_secret_key=False,
-        save_galois_keys=True
-    )
+def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> str:
+    """
+    Ask the Docker cloud to compute the encrypted average of stored loan amounts.
 
-    # 5. Ask Docker to compute the encrypted average
-    compute_response = requests.post(
+    The cloud performs: encrypted_sum * (1.0 / count)
+
+    Note: Feature 3 will move the division to the trusted side. At that point
+    this function will be replaced by a cloud_compute_sum() call.
+
+    Args:
+        data_id: UUID of the stored ciphertext.
+        count: Number of values encrypted in the ciphertext vector.
+        public_context_b64: Base64-encoded public CKKS context.
+
+    Returns:
+        Base64-encoded ciphertext of the encrypted average.
+
+    Raises:
+        requests.RequestException: If the cloud is unreachable.
+        ValueError: If the cloud returns an error response.
+    """
+    response = requests.post(
         f"{CLOUD_URL}/api/compute/average",
         json={
             "data_id": data_id,
-            "count": len(loan_amounts),
-            "public_context": encode_bytes(
-                public_context
-            )
+            "count": count,
+            "public_context": public_context_b64,
         },
-        timeout=120
+        timeout=120,
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if "error" in result:
+        raise ValueError(f"Cloud computation error: {result['error']}")
+
+    return result["ciphertext"]  # base64 string
+
+
+# ---------------------------------------------------------------------------
+# Analytics pipeline
+# ---------------------------------------------------------------------------
+
+def calculate_fhe_average(loan_amounts: list[float]) -> float:
+    """
+    Calculate the average loan amount using FHE.
+
+    Workflow:
+      1. Encrypt loan amounts via the FHE service
+      2. Upload ciphertext to the Docker cloud
+      3. Fetch the public context from the FHE service
+      4. Request encrypted average computation from the cloud
+      5. Decrypt the encrypted result via the FHE service
+      6. Return the first (scalar) value of the decrypted result
+
+    The secret key remains isolated within the FHE Processing Service
+    at all times. The cloud only sees ciphertext and a public context.
+
+    Args:
+        loan_amounts: Non-empty list of plaintext loan amounts.
+
+    Returns:
+        The decrypted average loan amount as a float.
+
+    Raises:
+        requests.RequestException: On communication failure with FHE service or cloud.
+        ValueError: On computation or serialization error.
+    """
+    # Step 1: Encrypt via FHE service
+    ciphertext_b64 = fhe_encrypt(loan_amounts)
+
+    # Step 2: Upload ciphertext to cloud
+    data_id = cloud_store_ciphertext(ciphertext_b64)
+
+    # Step 3: Get public context from FHE service (no secret key)
+    public_context_b64 = fhe_public_context()
+
+    # Step 4: Ask cloud to compute encrypted average
+    result_ciphertext_b64 = cloud_compute_average(
+        data_id=data_id,
+        count=len(loan_amounts),
+        public_context_b64=public_context_b64,
     )
 
-    compute_response.raise_for_status()
+    # Step 5: Decrypt result via FHE service
+    decrypted_values = fhe_decrypt(result_ciphertext_b64)
 
-    # 6. Receive the encrypted result
-    result_bytes = base64.b64decode(
-        compute_response.json()["ciphertext"],
-        validate=True
-    )
-
-    # 7. Decrypt locally with the private context
-    encrypted_result = ts.ckks_vector_from(
-        context,
-        result_bytes
-    )
-
-    return float(encrypted_result.decrypt()[0])
+    # Step 6: Return the scalar average (first element of the decrypted vector)
+    return float(decrypted_values[0])
 
 
-# Existing API: Retrieve loan count
+# ---------------------------------------------------------------------------
+# Flask endpoints
+# ---------------------------------------------------------------------------
+
 @app.route("/api/loan-count", methods=["GET"])
 def get_loan_count():
+    """
+    Return the number of loans matching the given status filter.
+
+    Query parameter:
+        status: 'active', 'closed', or 'all' (default: 'all')
+
+    Response (200):
+        {"loan_status": "active", "loan_count": 13}
+    """
     status = request.args.get("status", "all")
     status = status.strip().lower()
 
@@ -135,12 +330,11 @@ def get_loan_count():
                         OR LOWER(TRIM(status)) = %s
                     );
                 """, (status, status))
-
                 count = cursor.fetchone()[0]
 
         return jsonify({
             "loan_status": status,
-            "loan_count": count
+            "loan_count": count,
         })
 
     except psycopg.Error:
@@ -148,9 +342,34 @@ def get_loan_count():
         return jsonify({"error": "Database error"}), 500
 
 
-# Frontend-facing encrypted analytics API
 @app.route("/api/analytics", methods=["POST"])
 def get_analytics():
+    """
+    Perform a privacy-preserving FHE analytics computation on the loan portfolio.
+
+    Request body:
+        {
+            "operation": "average_loan_amount",
+            "loan_status": "active"  // or "closed" or "all"
+        }
+
+    Supported operations:
+        - "average_loan_amount": Average of all loan_amount values (FHE)
+
+    Success response (200):
+        {
+            "success": true,
+            "loan_status": "active",
+            "operation": "average_loan_amount",
+            "result": 88115.38,
+            "unit": "USD",
+            "loan_count": 13,
+            "approximate": true
+        }
+
+    The "approximate" field indicates this result was produced by FHE and may
+    differ from an exact plaintext calculation by a small amount (sub-cent).
+    """
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -167,7 +386,9 @@ def get_analytics():
     if status not in ("active", "closed", "all"):
         return jsonify({"error": "Invalid loan status"}), 400
 
-    # Only our first FHE statistic is implemented
+    # Only average_loan_amount is implemented in this feature branch.
+    # Outstanding balance and weighted interest rate will be added in
+    # Feature 4 and Feature 5 respectively.
     if operation != "average_loan_amount":
         return jsonify({
             "error": "Operation not implemented yet"
@@ -180,10 +401,10 @@ def get_analytics():
         if not loan_amounts:
             return jsonify({
                 "success": False,
-                "error": "No matching loan records"
+                "error": "No matching loan records",
             }), 404
 
-        # Real FHE computation through Docker
+        # FHE computation via the FHE Processing Service and Docker cloud
         result = calculate_fhe_average(loan_amounts)
 
         # Return decrypted result to frontend
@@ -194,7 +415,7 @@ def get_analytics():
             "result": round(result, 2),
             "unit": "USD",
             "loan_count": len(loan_amounts),
-            "approximate": True
+            "approximate": True,
         })
 
     except psycopg.Error:
@@ -202,9 +423,9 @@ def get_analytics():
         return jsonify({"error": "Database error"}), 500
 
     except requests.RequestException:
-        app.logger.exception("Cloud communication failed")
+        app.logger.exception("Service communication failed")
         return jsonify({
-            "error": "Cloud computation unavailable"
+            "error": "A required service is unavailable"
         }), 502
 
     except (ValueError, TypeError, RuntimeError, KeyError):
