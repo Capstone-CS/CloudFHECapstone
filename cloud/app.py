@@ -248,5 +248,99 @@ def compute_average():
         }), 400
 
 
+# Weighted average interest rate: multiply two encrypted vectors, sum products
+# and sum balances, return both encrypted results.
+@app.route("/api/compute/weighted-sum", methods=["POST"])
+def compute_weighted_sum():
+    """
+    Compute the numerator and denominator for a balance-weighted average.
+
+    The caller supplies two encrypted vectors of equal length:
+        rates_id:    encrypted interest_rate values
+        balances_id: encrypted loan_balance values
+
+    This endpoint performs:
+        encrypted_products  = enc_rates * enc_balances   (element-wise, ciphertext x ciphertext)
+        encrypted_numerator = encrypted_products.sum()
+        encrypted_denominator = enc_balances.sum()
+
+    Both sums are returned as separate base64-encoded ciphertexts.
+    The secret key is never required; only the public evaluation context
+    (with relinearization and Galois keys) is used.
+
+    Request body:
+        {
+            "rates_id":    "<data_id of encrypted rates>",
+            "balances_id": "<data_id of encrypted balances>",
+            "public_context": "<base64 public context with relin + galois keys>"
+        }
+
+    Success response (200):
+        {
+            "success": true,
+            "numerator_ciphertext":   "<base64>",
+            "denominator_ciphertext": "<base64>"
+        }
+    """
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    rates_id = data.get("rates_id")
+    balances_id = data.get("balances_id")
+    public_context = data.get("public_context")
+
+    if not rates_id or not isinstance(rates_id, str):
+        return jsonify({"error": "Missing or invalid rates_id"}), 400
+
+    if not balances_id or not isinstance(balances_id, str):
+        return jsonify({"error": "Missing or invalid balances_id"}), 400
+
+    if rates_id not in encrypted_store:
+        return jsonify({"error": "Rates ciphertext not found"}), 404
+
+    if balances_id not in encrypted_store:
+        return jsonify({"error": "Balances ciphertext not found"}), 404
+
+    if not public_context or not isinstance(public_context, str):
+        return jsonify({"error": "Missing or invalid public_context"}), 400
+
+    try:
+        # Load public evaluation context (must include relin + galois keys)
+        context_bytes = decode_base64(public_context)
+        context = ts.context_from(context_bytes)
+
+        if context.is_private():
+            return jsonify({
+                "error": "Secret key must not be sent to cloud"
+            }), 400
+
+        # Reconstruct encrypted vectors
+        enc_rates = ts.ckks_vector_from(context, encrypted_store[rates_id])
+        enc_balances = ts.ckks_vector_from(context, encrypted_store[balances_id])
+
+        # Element-wise ciphertext x ciphertext multiplication
+        # TenSEAL automatically applies relinearization and rescaling
+        enc_products = enc_rates * enc_balances
+
+        # Encrypted summation of products (numerator: SUM(rate * balance))
+        enc_numerator = enc_products.sum()
+
+        # Encrypted summation of balances (denominator: SUM(balance))
+        enc_denominator = enc_balances.sum()
+
+        return jsonify({
+            "success": True,
+            "numerator_ciphertext": base64.b64encode(enc_numerator.serialize()).decode("ascii"),
+            "denominator_ciphertext": base64.b64encode(enc_denominator.serialize()).decode("ascii"),
+        })
+
+    except (ValueError, TypeError, RuntimeError):
+        return jsonify({
+            "error": "Encrypted weighted sum computation failed"
+        }), 400
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
