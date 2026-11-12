@@ -490,6 +490,72 @@ def test_calculate_fhe_average_empty_dataset():
         return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
 
 
+def test_e2e_total_balance_13_loans():
+    """
+    Feature 4: End-to-end total balance calculation using simulated loan balances.
+    Tests encryption, cloud summation, and decryption (no division).
+    """
+    if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
+        return SKIP, "Requires both FHE service and Docker cloud"
+
+    balances = [
+        12500.0, 4200.5, 185000.0, 25000.0, 50000.0, 15000.0, 75000.0,
+        32000.0, 95000.0, 110000.0, 45000.0, 28000.0, 313904.5
+    ]
+    expected_sum = sum(balances)
+
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    if not enc_r.ok:
+        return FAIL, f"Encryption failed: {enc_r.text}"
+
+    up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
+    if not up_r.ok:
+        return FAIL, f"Cloud upload failed: {up_r.text}"
+
+    ctx_r = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10)
+    if not ctx_r.ok:
+        return FAIL, f"Public context fetch failed: {ctx_r.text}"
+
+    sum_r = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json={"data_id": up_r.json()["data_id"], "public_context": ctx_r.json()["public_context"]},
+        timeout=60,
+    )
+    if not sum_r.ok:
+        return FAIL, f"Cloud sum failed: {sum_r.text}"
+
+    dec_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": sum_r.json()["ciphertext"]},
+        timeout=30,
+    )
+    if not dec_r.ok:
+        return FAIL, f"Decryption failed: {dec_r.text}"
+
+    decrypted_sum = dec_r.json()["values"][0]
+    diff = abs(decrypted_sum - expected_sum)
+
+    if diff < 0.01:
+        return PASS, f"Expected: ${expected_sum:,.2f}, FHE: ${decrypted_sum:,.4f}, Diff: ${diff:.6f}"
+    return FAIL, f"Total balance error ${diff:.4f} exceeds tolerance"
+
+
+def test_calculate_fhe_total_balance_empty_dataset():
+    """calculate_fhe_total_balance raises ValueError when loan list is empty."""
+    import os
+    os.environ["DB_PASSWORD"] = "testpass"
+    from trusted.api import calculate_fhe_total_balance
+    try:
+        calculate_fhe_total_balance([])
+        return FAIL, "Expected ValueError on empty list, but no exception was raised"
+    except ValueError as exc:
+        if "empty" in str(exc).lower():
+            return PASS, f"Correctly raised ValueError: {exc}"
+        return FAIL, f"Unexpected ValueError message: {exc}"
+    except Exception as exc:
+        return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
+
+
 # ---------------------------------------------------------------------------
 # Tests — Backend API (requires all three services + PostgreSQL)
 # ---------------------------------------------------------------------------
@@ -532,6 +598,92 @@ def test_backend_analytics_average():
         f"approximate={body.get('approximate')}"
     )
     return PASS, detail
+
+
+def test_backend_analytics_total_balance_active():
+    """
+    Backend /api/analytics returns total_balance for active loans (Feature 4).
+    Requires PostgreSQL, FHE service, and cloud to all be running.
+    """
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "total_balance", "loan_status": "active"},
+        timeout=180,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+
+    body = r.json()
+    if not body.get("success"):
+        return FAIL, f"Response indicates failure: {body}"
+
+    result = body.get("result")
+    if not isinstance(result, (int, float)):
+        return FAIL, f"result is not numeric: {result}"
+
+    detail = (
+        f"result=${result:,.2f}  loan_count={body.get('loan_count')}  "
+        f"approximate={body.get('approximate')}"
+    )
+    return PASS, detail
+
+
+def test_backend_analytics_outstanding_balance_alias():
+    """Backend /api/analytics accepts 'outstanding_balance' as an alias for total_balance."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "outstanding_balance", "loan_status": "active"},
+        timeout=180,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+
+    body = r.json()
+    if not body.get("success") or body.get("operation") != "outstanding_balance":
+        return FAIL, f"Unexpected response: {body}"
+
+    return PASS, f"result=${body.get('result'):,.2f}  loan_count={body.get('loan_count')}"
+
+
+def test_backend_analytics_total_balance_all():
+    """Backend /api/analytics returns total_balance for all loans."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "total_balance", "loan_status": "all"},
+        timeout=180,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+
+    body = r.json()
+    if not body.get("success"):
+        return FAIL, f"Response indicates failure: {body}"
+
+    return PASS, f"result=${body.get('result'):,.2f}  loan_count={body.get('loan_count')}"
+
+
+def test_backend_analytics_total_balance_closed_404():
+    """Backend /api/analytics returns 404 when querying closed loans if none exist."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "total_balance", "loan_status": "closed"},
+        timeout=180,
+    )
+    if r.status_code == 404:
+        return PASS, f"Correctly returned 404: {r.json().get('error')}"
+    return FAIL, f"Expected 404, got {r.status_code}: {r.text}"
 
 
 def test_backend_invalid_operation():
@@ -584,7 +736,7 @@ def test_backend_missing_json_body():
 def main():
     print()
     print("=" * 60)
-    print("  Feature 1 & Feature 3 — FHE & Trusted-Side Averaging Tests")
+    print("  Feature 1, 3 & 4 — FHE Analytics Test Suite")
     print("=" * 60)
 
     sections = [
@@ -601,17 +753,23 @@ def main():
         ("Docker Cloud API (port 5000)", [
             ("Health check", test_cloud_health),
             ("Reject private context on /average", test_cloud_rejects_private_context),
-            ("Encrypted sum computation (Feature 3)", test_cloud_sum_endpoint),
-            ("Reject private context on /sum (Feature 3)", test_cloud_sum_rejects_private_context),
+            ("Encrypted sum computation (Feature 3/4)", test_cloud_sum_endpoint),
+            ("Reject private context on /sum (Feature 3/4)", test_cloud_sum_rejects_private_context),
         ]),
-        ("End-to-End: Trusted-Side Averaging (no DB)", [
+        ("End-to-End: Computations (no DB)", [
             ("Feature 3: Trusted-side avg 13 loans (sum + trusted div)", test_e2e_trusted_side_average_13_loans),
             ("Feature 3: Single-loan average (count = 1)", test_e2e_single_loan_average),
             ("Feature 3: Empty dataset handling (ValueError)", test_calculate_fhe_average_empty_dataset),
+            ("Feature 4: Total balance 13 loans (sum only, no div)", test_e2e_total_balance_13_loans),
+            ("Feature 4: Empty dataset handling (ValueError)", test_calculate_fhe_total_balance_empty_dataset),
         ]),
         ("Backend API (port 5001 — requires all services + DB)", [
             ("Backend reachable", test_backend_health_reachable),
             ("POST /api/analytics average_loan_amount", test_backend_analytics_average),
+            ("Feature 4: POST /api/analytics total_balance (active)", test_backend_analytics_total_balance_active),
+            ("Feature 4: POST /api/analytics outstanding_balance alias", test_backend_analytics_outstanding_balance_alias),
+            ("Feature 4: POST /api/analytics total_balance (all)", test_backend_analytics_total_balance_all),
+            ("Feature 4: POST /api/analytics total_balance (closed -> 404)", test_backend_analytics_total_balance_closed_404),
             ("Reject unsupported operation", test_backend_invalid_operation),
             ("Reject invalid loan status", test_backend_invalid_status),
             ("Reject non-JSON body", test_backend_missing_json_body),

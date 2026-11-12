@@ -95,6 +95,33 @@ def get_loan_amounts(status: str) -> list[float]:
     return [float(row[0]) for row in rows]
 
 
+def get_loan_balances(status: str) -> list[float]:
+    """
+    Return loan_balance values for loans matching the given status.
+
+    Args:
+        status: 'active', 'closed', or 'all' (already validated by caller).
+
+    Returns:
+        A list of floats. May be empty if no matching loans exist.
+    """
+    with connect_db() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT loan_balance
+                FROM public.loan
+                WHERE loan_balance IS NOT NULL
+                  AND (
+                      %s = 'all'
+                      OR LOWER(TRIM(status)) = %s
+                  )
+                ORDER BY loan_id;
+            """, (status, status))
+            rows = cursor.fetchall()
+
+    return [float(row[0]) for row in rows]
+
+
 # ---------------------------------------------------------------------------
 # FHE Service helpers
 #
@@ -329,6 +356,57 @@ def calculate_fhe_average(loan_amounts: list[float]) -> float:
     return float(decrypted_sum / count)
 
 
+def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
+    """
+    Calculate the total outstanding loan balance using FHE encrypted summation.
+
+    Workflow:
+      1. Encrypt loan balances via the FHE service (port 5002)
+      2. Upload ciphertext to the Docker cloud (port 5000)
+      3. Fetch the public context from the FHE service (no secret key)
+      4. Request encrypted summation from the cloud
+      5. Decrypt the encrypted sum via the FHE service
+      6. Return the decrypted total sum as a float (no division)
+
+    The secret key remains isolated within the FHE Processing Service.
+    The cloud performs ONLY encrypted summation and never receives the
+    secret key or decrypted balances.
+
+    Args:
+        loan_balances: Non-empty list of plaintext loan balances.
+
+    Returns:
+        The total outstanding loan balance as a float.
+
+    Raises:
+        ValueError: If loan_balances is empty or computation fails.
+        requests.RequestException: On communication failure with services.
+    """
+    if len(loan_balances) == 0:
+        raise ValueError("Cannot calculate total balance of an empty loan list")
+
+    # Step 1: Encrypt via FHE service
+    ciphertext_b64 = fhe_encrypt(loan_balances)
+
+    # Step 2: Upload ciphertext to cloud
+    data_id = cloud_store_ciphertext(ciphertext_b64)
+
+    # Step 3: Get public context from FHE service (no secret key)
+    public_context_b64 = fhe_public_context()
+
+    # Step 4: Ask cloud to compute encrypted SUM ONLY
+    sum_ciphertext_b64 = cloud_compute_sum(
+        data_id=data_id,
+        public_context_b64=public_context_b64,
+    )
+
+    # Step 5: Decrypt encrypted sum via FHE service
+    decrypted_values = fhe_decrypt(sum_ciphertext_b64)
+    decrypted_sum = decrypted_values[0]
+
+    return float(decrypted_sum)
+
+
 # ---------------------------------------------------------------------------
 # Flask endpoints
 # ---------------------------------------------------------------------------
@@ -380,19 +458,21 @@ def get_analytics():
 
     Request body:
         {
-            "operation": "average_loan_amount",
-            "loan_status": "active"  // or "closed" or "all"
+            "operation": "total_balance", // or "average_loan_amount"
+            "loan_status": "active"       // or "closed" or "all"
         }
 
     Supported operations:
         - "average_loan_amount": Average of all loan_amount values (FHE)
+        - "total_balance": Total of all loan_balance values (FHE)
+        - "outstanding_balance": Alias for total_balance (FHE)
 
     Success response (200):
         {
             "success": true,
             "loan_status": "active",
-            "operation": "average_loan_amount",
-            "result": 88115.38,
+            "operation": "total_balance",
+            "result": 990605.00,
             "unit": "USD",
             "loan_count": 13,
             "approximate": true
@@ -417,26 +497,31 @@ def get_analytics():
     if status not in ("active", "closed", "all"):
         return jsonify({"error": "Invalid loan status"}), 400
 
-    # Only average_loan_amount is implemented in this feature branch.
-    # Outstanding balance and weighted interest rate will be added in
-    # Feature 4 and Feature 5 respectively.
-    if operation != "average_loan_amount":
+    if operation not in ("average_loan_amount", "total_balance", "outstanding_balance"):
         return jsonify({
             "error": "Operation not implemented yet"
         }), 400
 
     try:
-        # Retrieve selected records from PostgreSQL
-        loan_amounts = get_loan_amounts(status)
+        if operation == "average_loan_amount":
+            records = get_loan_amounts(status)
+            if not records:
+                return jsonify({
+                    "success": False,
+                    "error": "No matching loan records",
+                }), 404
+            result = calculate_fhe_average(records)
+            unit = "USD"
 
-        if not loan_amounts:
-            return jsonify({
-                "success": False,
-                "error": "No matching loan records",
-            }), 404
-
-        # FHE computation via the FHE Processing Service and Docker cloud
-        result = calculate_fhe_average(loan_amounts)
+        elif operation in ("total_balance", "outstanding_balance"):
+            records = get_loan_balances(status)
+            if not records:
+                return jsonify({
+                    "success": False,
+                    "error": "No matching loan records",
+                }), 404
+            result = calculate_fhe_total_balance(records)
+            unit = "USD"
 
         # Return decrypted result to frontend
         return jsonify({
@@ -444,8 +529,8 @@ def get_analytics():
             "loan_status": status,
             "operation": operation,
             "result": round(result, 2),
-            "unit": "USD",
-            "loan_count": len(loan_amounts),
+            "unit": unit,
+            "loan_count": len(records),
             "approximate": True,
         })
 
