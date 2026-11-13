@@ -23,11 +23,18 @@ import psycopg
 import requests
 import tenseal as ts
 
+from trusted.key_manager import get_or_create_auth_token
+
 getcontext().prec = 50
 
 CLOUD_URL = "http://127.0.0.1:5000"
 FHE_SERVICE_URL = "http://127.0.0.1:5002"
 BACKEND_URL = "http://127.0.0.1:5001"
+AUTH_TOKEN = get_or_create_auth_token()
+AUTH_HEADERS = {
+    "Authorization": f"Bearer {AUTH_TOKEN}",
+    "Content-Type": "application/json",
+}
 
 
 def encode_bytes(data: bytes) -> str:
@@ -86,7 +93,9 @@ def run_fhe_weighted_sum(rates, balances):
     # Encrypt rates
     enc_rates_resp = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
-        json={"values": rates}, timeout=30,
+        json={"values": rates},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     enc_rates_resp.raise_for_status()
     rates_ciphertext_b64 = enc_rates_resp.json()["ciphertext"]
@@ -94,7 +103,9 @@ def run_fhe_weighted_sum(rates, balances):
     # Encrypt balances
     enc_bal_resp = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
-        json={"values": balances}, timeout=30,
+        json={"values": balances},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     enc_bal_resp.raise_for_status()
     balances_ciphertext_b64 = enc_bal_resp.json()["ciphertext"]
@@ -135,7 +146,9 @@ def run_fhe_weighted_sum(rates, balances):
     # Decrypt numerator (SUM(rate * balance))
     dec_num = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
-        json={"ciphertext": ws_data["numerator_ciphertext"]}, timeout=30,
+        json={"ciphertext": ws_data["numerator_ciphertext"]},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     dec_num.raise_for_status()
     numerator = dec_num.json()["values"][0]
@@ -143,7 +156,9 @@ def run_fhe_weighted_sum(rates, balances):
     # Decrypt denominator (SUM(balance))
     dec_den = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
-        json={"ciphertext": ws_data["denominator_ciphertext"]}, timeout=30,
+        json={"ciphertext": ws_data["denominator_ciphertext"]},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     dec_den.raise_for_status()
     denominator = dec_den.json()["values"][0]

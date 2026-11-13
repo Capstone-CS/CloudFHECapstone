@@ -31,6 +31,8 @@ import psycopg
 import requests
 from flask import Flask, jsonify, request
 
+from trusted.key_manager import get_or_create_auth_token
+
 app = Flask(__name__)
 
 # ---------------------------------------------------------------------------
@@ -163,11 +165,25 @@ def get_rates_and_balances(status: str) -> tuple[list[float], list[float]]:
 
 
 
+# ---------------------------------------------------------------------------
+# FHE Service helpers
 #
 # These functions call the local FHE Processing Service (port 5002).
-# They handle serialization so the rest of the code works with plain
-# Python values and base64 strings.
+# They authenticate using the shared token and handle serialization so
+# the rest of the code works with plain Python values and base64 strings.
 # ---------------------------------------------------------------------------
+
+# Authentication token for communicating with the FHE Processing Service
+FHE_AUTH_TOKEN = get_or_create_auth_token()
+
+
+def _fhe_headers() -> dict[str, str]:
+    """Return HTTP headers for authenticated requests to the FHE service."""
+    return {
+        "Authorization": f"Bearer {FHE_AUTH_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
 
 def fhe_encrypt(values: list[float]) -> str:
     """
@@ -186,6 +202,7 @@ def fhe_encrypt(values: list[float]) -> str:
     response = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": values},
+        headers=_fhe_headers(),
         timeout=60,
     )
     response.raise_for_status()
@@ -214,6 +231,7 @@ def fhe_decrypt(ciphertext_b64: str) -> list[float]:
     response = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": ciphertext_b64},
+        headers=_fhe_headers(),
         timeout=60,
     )
     response.raise_for_status()

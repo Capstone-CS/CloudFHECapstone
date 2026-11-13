@@ -1,28 +1,40 @@
-
 """
-FHE Processing Service — Port 5002
+FHE Processing Service — Port 5002 (Feature 2: Persistent Keys & Authentication)
 
 Responsibilities:
   - Owns the CKKS context and secret key
-  - Generates encryption keys at startup
-  - Encrypts plaintext financial values on request
-  - Decrypts encrypted computation results on request
-  - Exports the public context (no secret key) for cloud use
+  - Manages persistent key lifecycle: loads existing keys from disk or generates
+    initial keys during first setup
+  - Protects secret key material at rest using Windows DPAPI in %USERPROFILE%\\.fhe_keys
+  - Authenticates incoming requests via shared bearer token (constant-time check)
+  - Encrypts plaintext financial values on authorized request
+  - Decrypts encrypted computation results on authorized request
+  - Exports the public evaluation context (no secret key) for cloud use
 
-This service binds to 127.0.0.1 only. It never communicates with the
-untrusted Docker cloud. All cloud communication is handled by the
-Backend API (api.py).
+Security Architecture:
+  - Persistent Keys at Rest: The serialized private CKKS context is encrypted
+    using Windows Data Protection API (DPAPI) and stored outside the git
+    repository in %USERPROFILE%\\.fhe_keys. Only the logged-in Windows user account
+    can decrypt this file. File permissions are restricted via NTFS ACLs (icacls).
+  - Fail-Safe Key Protection: If an existing key file is corrupted, inaccessible,
+    or empty, the service terminates immediately with an error rather than
+    overwriting it, preventing permanent data loss of existing ciphertexts.
+  - Endpoint Authentication: Sensitive endpoints (/fhe/decrypt and /fhe/encrypt)
+    require a valid Bearer token. Tokens are compared using constant-time hashing
+    (hmac.compare_digest) to prevent timing side-channels.
+  - Transport Security Note: Authenticated localhost HTTP prevents unauthorized
+    local processes from invoking decryption. However, localhost HTTP does not
+    provide mutual identity verification. In a distributed multi-node production
+    deployment, mutual TLS (mTLS) with hardware security modules (HSM) is required.
 
-Security note: The secret key is held in process memory only. It is never
-serialized to disk or transmitted over the network. Restarting this service
-generates new keys and invalidates any in-flight ciphertext. Key persistence
-will be addressed in Feature 2.
-
-Decryption endpoint access: This service is intended to run on localhost
-and is not exposed to external networks. For the capstone prototype, network
-isolation (binding to 127.0.0.1) is the primary access control. A
-production deployment would require mutual TLS and/or a shared secret
-between the backend API and this service.
+Key Rotation Procedure:
+  When rotating CKKS keys:
+    1. Ciphertexts encrypted under an old key CANNOT be decrypted by a new key.
+    2. Any existing ciphertexts in cloud storage or databases must be decrypted
+       using the active key and re-encrypted with the replacement key.
+    3. The new public context must be uploaded to the cloud service.
+    4. The old key material should be archived securely until all dependent
+       ciphertexts have been migrated.
 """
 
 import base64
@@ -31,64 +43,55 @@ import binascii
 import tenseal as ts
 from flask import Flask, jsonify, request
 
+from trusted.key_manager import (
+    load_or_create_ckks_context,
+    get_or_create_auth_token,
+    verify_auth_token,
+    POLY_MODULUS_DEGREE,
+)
+
 app = Flask(__name__)
 
 # ---------------------------------------------------------------------------
-# CKKS context — initialized once at startup, reused for all requests.
-# The full context (with secret key) lives only in this process.
-# Feature 2 will add key rotation and optional key persistence.
+# Persistent CKKS Context & Authentication Token Initialization
 # ---------------------------------------------------------------------------
 
-# CKKS parameters used consistently across the entire project.
-# poly_modulus_degree=8192 supports vectors up to 4096 elements.
-# coeff_mod_bit_sizes=[60, 45, 45, 60] gives multiplicative depth 2,
-# which is enough for addition (Feature 3/4) and one multiplication
-# level (Feature 5 weighted average).
-_POLY_MOD_DEGREE = 8192
-_COEFF_MOD_BITS = [60, 45, 45, 60]
-_GLOBAL_SCALE = 2 ** 45
+# Loads persistent key from disk (DPAPI-protected) or generates once on initial setup.
+# Fails safely with RuntimeError if existing key material is corrupted or inaccessible.
+_context, _public_context_bytes = load_or_create_ckks_context()
 
-
-def _build_context():
-    """Create and return a fully initialized CKKS context with all keys."""
-    context = ts.context(
-        ts.SCHEME_TYPE.CKKS,
-        poly_modulus_degree=_POLY_MOD_DEGREE,
-        coeff_mod_bit_sizes=_COEFF_MOD_BITS,
-    )
-    context.global_scale = _GLOBAL_SCALE
-
-    # Galois keys: required for the .sum() rotation used in encrypted summation
-    context.generate_galois_keys()
-
-    # Relinearization keys: required for ciphertext x ciphertext multiplication
-    # (Feature 5 — weighted average interest rate). Generating them now means
-    # the same context works for all current and planned operations.
-    context.generate_relin_keys()
-
-    return context
-
-
-# Module-level context — secret key lives only here
-_context = _build_context()
-
-# Pre-serialized public context (no secret key).
-# Recomputed whenever the context changes (e.g., after key rotation in Feature 2).
-def _make_public_context_bytes():
-    """Return serialized context bytes with galois keys but no secret key."""
-    return _context.serialize(
-        save_secret_key=False,
-        save_galois_keys=True,
-        save_relin_keys=True,
-    )
-
-
-_public_context_bytes = _make_public_context_bytes()
+# Loads token from FHE_SERVICE_AUTH_TOKEN environment variable or secure token file
+_auth_token = get_or_create_auth_token()
 
 
 # ---------------------------------------------------------------------------
-# Helper utilities
+# Authentication & Helper Utilities
 # ---------------------------------------------------------------------------
+
+def _extract_auth_token() -> str | None:
+    """Extract token from Authorization: Bearer <token> or X-FHE-Auth-Token header."""
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[7:].strip()
+    custom_header = request.headers.get("X-FHE-Auth-Token", "")
+    if custom_header:
+        return custom_header.strip()
+    return None
+
+
+def _require_auth():
+    """
+    Verify the client request contains a valid authentication token.
+    Uses constant-time comparison to prevent timing attacks.
+    Returns None if valid, or a Flask JSON 401 response if unauthorized.
+    """
+    token = _extract_auth_token()
+    if not token or not verify_auth_token(token, _auth_token):
+        return jsonify({
+            "error": "Unauthorized: missing or invalid authentication token"
+        }), 401
+    return None
+
 
 def _decode_base64(value: str) -> bytes:
     """Decode a base64 string, raising ValueError on bad input."""
@@ -115,6 +118,8 @@ def health():
     return jsonify({
         "status": "ok",
         "service": "fhe-processing-service",
+        "keys_loaded": True,
+        "authenticated": True,
     })
 
 
@@ -126,6 +131,8 @@ def get_public_context():
     The backend API uses this to give the Docker cloud the evaluation
     keys it needs to perform homomorphic operations. The cloud can verify
     that the returned context is public by calling context.is_private().
+
+    Public context contains NO secret key and is safe for unauthenticated read.
     """
     return jsonify({
         "public_context": _encode_base64(_public_context_bytes),
@@ -136,33 +143,35 @@ def get_public_context():
 def encrypt():
     """
     Encrypt a list of plaintext floating-point values.
+    Requires authentication.
+
+    Request headers:
+        Authorization: Bearer <token>
 
     Request body:
         {"values": [28500.0, 8000.0, 22000.0, ...]}
 
     Response:
         {"ciphertext": "<base64>"}
-
-    The returned ciphertext is serialized using the full private context so it
-    can later be decrypted by this service. The base64 string is safe to pass
-    to the backend API for forwarding to the Docker cloud.
     """
-    data = request.get_json(silent=True)
+    auth_err = _require_auth()
+    if auth_err:
+        return auth_err
 
+    data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON"}), 400
 
     values = data.get("values")
-
     if not isinstance(values, list) or not values:
         return jsonify({"error": "values must be a non-empty list"}), 400
 
     if not all(isinstance(v, (int, float)) for v in values):
         return jsonify({"error": "All values must be numbers"}), 400
 
-    if len(values) > _POLY_MOD_DEGREE // 2:
+    if len(values) > POLY_MODULUS_DEGREE // 2:
         return jsonify({
-            "error": f"Too many values: maximum is {_POLY_MOD_DEGREE // 2}"
+            "error": f"Too many values: maximum is {POLY_MODULUS_DEGREE // 2}"
         }), 400
 
     try:
@@ -179,23 +188,22 @@ def encrypt():
 def decrypt():
     """
     Decrypt a ciphertext produced by an FHE computation.
+    Requires authentication.
+
+    Request headers:
+        Authorization: Bearer <token>
 
     Request body:
         {"ciphertext": "<base64>"}
 
     Response:
         {"values": [88115.38461...]}
-
-    The caller (backend API) is responsible for taking only the first element
-    if the computation result is a scalar (e.g., after .sum()).
-
-    Security note: This endpoint returns plaintext. In this prototype, access
-    is restricted to localhost only (service binds to 127.0.0.1). The backend
-    API is the only intended caller — the Docker cloud has no path to this
-    service.
     """
-    data = request.get_json(silent=True)
+    auth_err = _require_auth()
+    if auth_err:
+        return auth_err
 
+    data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Invalid JSON"}), 400
 
