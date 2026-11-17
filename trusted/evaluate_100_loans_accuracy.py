@@ -28,6 +28,7 @@ import time
 import psycopg
 import requests
 
+from trusted.api import chunk_paired_values, chunk_values, cloud_delete_ciphertexts
 from trusted.key_manager import (
     get_or_create_auth_token,
     POLY_MODULUS_DEGREE,
@@ -211,12 +212,17 @@ def cloud_store_data(ciphertext: str):
     return resp.json()["data_id"], (t1 - t0)
 
 
-def cloud_compute_sum(data_id: str, public_context: str):
+def cloud_compute_sum(data_ids: list[str], public_context: str):
+    payload = (
+        {"data_id": data_ids[0], "public_context": public_context, "cleanup": True}
+        if len(data_ids) == 1
+        else {"data_ids": data_ids, "public_context": public_context, "cleanup": True}
+    )
     t0 = time.perf_counter()
     resp = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
-        json={"data_id": data_id, "public_context": public_context},
-        timeout=120,
+        json=payload,
+        timeout=180,
     )
     t1 = time.perf_counter()
     resp.raise_for_status()
@@ -227,16 +233,27 @@ def cloud_compute_sum(data_id: str, public_context: str):
     return res_ct, res_bytes, (t1 - t0), (t2 - t1)
 
 
-def cloud_compute_weighted_sum(rates_id: str, balances_id: str, public_context: str):
+def cloud_compute_weighted_sum(rates_ids: list[str], balances_ids: list[str], public_context: str):
+    payload = (
+        {
+            "rates_id": rates_ids[0],
+            "balances_id": balances_ids[0],
+            "public_context": public_context,
+            "cleanup": True,
+        }
+        if len(rates_ids) == 1
+        else {
+            "rates_ids": rates_ids,
+            "balances_ids": balances_ids,
+            "public_context": public_context,
+            "cleanup": True,
+        }
+    )
     t0 = time.perf_counter()
     resp = requests.post(
         f"{CLOUD_URL}/api/compute/weighted-sum",
-        json={
-            "rates_id": rates_id,
-            "balances_id": balances_id,
-            "public_context": public_context,
-        },
-        timeout=120,
+        json=payload,
+        timeout=240,
     )
     t1 = time.perf_counter()
     resp.raise_for_status()
@@ -255,8 +272,8 @@ def run_fhe_trial(
     public_context: str,
 ):
     """
-    Run one end-to-end FHE trial with fresh DB retrieval, fresh encryption,
-    and genuine monotonic timing breakdown across all phases.
+    Run one end-to-end FHE trial with fresh DB retrieval, automatic chunking
+    for > 4,096 records, fresh encryption, cleanup, and monotonic timing.
     """
     total_start = time.perf_counter()
 
@@ -264,55 +281,75 @@ def run_fhe_trial(
     prep_start = time.perf_counter()
     amounts, balances, rates = fetch_loan_data(dbname, status)
     if operation == "average_loan_amount":
-        float_vals = [float(a) for a in amounts]
+        raw_vals = [float(a) for a in amounts]
+        chunks = chunk_values(raw_vals)
+        num_chunks = len(chunks)
     elif operation == "total_balance":
-        float_vals = [float(b) for b in balances]
+        raw_vals = [float(b) for b in balances]
+        chunks = chunk_values(raw_vals)
+        num_chunks = len(chunks)
     elif operation == "average_interest_rate":
-        float_rates = [float(r) for r in rates]
-        float_bals = [float(b) for b in balances]
+        raw_rates = [float(r) for r in rates]
+        raw_bals = [float(b) for b in balances]
+        rate_chunks, bal_chunks = chunk_paired_values(raw_rates, raw_bals)
+        num_chunks = len(rate_chunks)
     else:
         raise ValueError(f"Unknown operation: {operation}")
     time_data_prep = time.perf_counter() - prep_start
 
     # Execution branches
     if operation in ("average_loan_amount", "total_balance"):
-        # Phase 2: Encryption
-        ct_b64, input_bytes, time_enc = fhe_encrypt(float_vals)
+        uploaded_ids: list[str] = []
+        input_bytes = 0
+        time_enc = 0.0
+        time_upload = 0.0
+        try:
+            for chunk in chunks:
+                ct_b64, ct_b, t_e = fhe_encrypt(chunk)
+                input_bytes += ct_b
+                time_enc += t_e
+                did, t_u = cloud_store_data(ct_b64)
+                uploaded_ids.append(did)
+                time_upload += t_u
 
-        # Phase 3: Upload
-        data_id, time_upload = cloud_store_data(ct_b64)
+            res_ct, res_bytes, time_compute, time_retrieval = cloud_compute_sum(
+                uploaded_ids, public_context
+            )
+        finally:
+            cloud_delete_ciphertexts(uploaded_ids)
 
-        # Phase 4 & 5: Cloud Compute (synchronous HTTP POST) & Result Extraction
-        res_ct, res_bytes, time_compute, time_retrieval = cloud_compute_sum(
-            data_id, public_context
-        )
-
-        # Phase 6: Decryption
         dec_vals, time_dec = fhe_decrypt(res_ct)
 
         if operation == "average_loan_amount":
-            unrounded_result = dec_vals[0] / len(float_vals)
+            unrounded_result = dec_vals[0] / len(raw_vals)
         else:
             unrounded_result = dec_vals[0]
 
     elif operation == "average_interest_rate":
-        # Encrypt rates & balances
-        rates_ct, r_bytes, t_enc1 = fhe_encrypt(float_rates)
-        bals_ct, b_bytes, t_enc2 = fhe_encrypt(float_bals)
-        input_bytes = r_bytes + b_bytes
-        time_enc = t_enc1 + t_enc2
+        rates_ids: list[str] = []
+        balances_ids: list[str] = []
+        input_bytes = 0
+        time_enc = 0.0
+        time_upload = 0.0
+        try:
+            for r_chunk, b_chunk in zip(rate_chunks, bal_chunks):
+                r_ct, r_b, t_e1 = fhe_encrypt(r_chunk)
+                b_ct, b_b, t_e2 = fhe_encrypt(b_chunk)
+                input_bytes += r_b + b_b
+                time_enc += t_e1 + t_e2
 
-        # Upload rates & balances
-        r_id, t_up1 = cloud_store_data(rates_ct)
-        b_id, t_up2 = cloud_store_data(bals_ct)
-        time_upload = t_up1 + t_up2
+                r_id, t_u1 = cloud_store_data(r_ct)
+                b_id, t_u2 = cloud_store_data(b_ct)
+                rates_ids.append(r_id)
+                balances_ids.append(b_id)
+                time_upload += t_u1 + t_u2
 
-        # Cloud weighted-sum compute & result extraction
-        num_ct, den_ct, res_bytes, time_compute, time_retrieval = cloud_compute_weighted_sum(
-            r_id, b_id, public_context
-        )
+            num_ct, den_ct, res_bytes, time_compute, time_retrieval = cloud_compute_weighted_sum(
+                rates_ids, balances_ids, public_context
+            )
+        finally:
+            cloud_delete_ciphertexts(rates_ids + balances_ids)
 
-        # Decrypt numerator & denominator
         num_vals, t_dec1 = fhe_decrypt(num_ct)
         den_vals, t_dec2 = fhe_decrypt(den_ct)
         time_dec = t_dec1 + t_dec2
@@ -329,6 +366,7 @@ def run_fhe_trial(
 
     metrics = {
         "unrounded_result": unrounded_result,
+        "num_chunks": num_chunks,
         "time_data_prep_ms": round(time_data_prep * 1000, 3),
         "time_encryption_ms": round(time_enc * 1000, 3),
         "time_upload_ms": round(time_upload * 1000, 3),
@@ -455,6 +493,7 @@ def run_evaluation(
                     "dataset_size": dataset_size,
                     "database_name": dbname,
                     "filtered_loan_count": sub_count,
+                    "num_chunks": m["num_chunks"],
                     "status_filter": flt,
                     "operation": op,
                     "poly_modulus_degree": POLY_MODULUS_DEGREE,
@@ -493,7 +532,7 @@ def run_evaluation(
     file_exists = os.path.exists(csv_filename)
     fieldnames = [
         "trial_id", "dataset_seed", "dataset_size", "database_name",
-        "filtered_loan_count", "status_filter", "operation",
+        "filtered_loan_count", "num_chunks", "status_filter", "operation",
         "poly_modulus_degree", "coeff_mod_bit_sizes", "global_scale",
         "plaintext_result", "fhe_unrounded", "absolute_error", "relative_error",
         "float64_half_ulp", "at_float64_resolution_limit",
