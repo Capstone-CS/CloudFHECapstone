@@ -132,6 +132,62 @@ def compute_add():
         return jsonify({
             "error": "Encrypted computation failed"
         }), 400
+# Sum all values in an encrypted vector (Homomorphic summation only)
+@app.route("/api/compute/sum", methods=["POST"])
+def compute_sum():
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid JSON"}), 400
+
+    data_id = data.get("data_id")
+    public_context = data.get("public_context")
+
+    if not data_id or not isinstance(data_id, str):
+        return jsonify({"error": "Missing or invalid data_id"}), 400
+
+    if data_id not in encrypted_store:
+        return jsonify({"error": "Ciphertext not found"}), 404
+
+    if not public_context or not isinstance(public_context, str):
+        return jsonify({"error": "Missing or invalid public_context"}), 400
+
+    try:
+        # Load context without the secret key
+        context_bytes = decode_base64(public_context)
+        context = ts.context_from(context_bytes)
+
+        if context.is_private():
+            return jsonify({
+                "error": "Private context not allowed"
+            }), 400
+
+        # Reconstruct encrypted vector
+        encrypted_loans = ts.ckks_vector_from(
+            context,
+            encrypted_store[data_id]
+        )
+
+        # HOMOMORPHIC SUMMATION ONLY (no division, no count needed)
+        encrypted_sum = encrypted_loans.sum()
+
+        # Serialize encrypted result
+        result_bytes = encrypted_sum.serialize()
+
+        return jsonify({
+            "success": True,
+            "operation": "sum",
+            "ciphertext": base64.b64encode(
+                result_bytes
+            ).decode("ascii")
+        })
+
+    except (ValueError, TypeError, RuntimeError):
+        return jsonify({
+            "error": "Encrypted sum computation failed"
+        }), 400
+
+
 # Average Loan amount
 @app.route("/api/compute/average", methods=["POST"])
 def compute_average():
