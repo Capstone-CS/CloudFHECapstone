@@ -29,14 +29,36 @@ failure clearly rather than raising an unhandled exception.
 """
 
 import base64
+import os
 import sys
+import tempfile
+
+# Ensure repository root is on sys.path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import requests
 import tenseal as ts
 
+from trusted.key_manager import (
+    DEFAULT_KEY_DIR,
+    KEY_FILE_NAME,
+    PUBLIC_CTX_FILE_NAME,
+    dpapi_protect,
+    dpapi_unprotect,
+    get_or_create_auth_token,
+    load_or_create_ckks_context,
+    verify_auth_token,
+)
+
 FHE_SERVICE_URL = "http://127.0.0.1:5002"
 CLOUD_URL = "http://127.0.0.1:5000"
 BACKEND_URL = "http://127.0.0.1:5001"
+
+AUTH_TOKEN = get_or_create_auth_token()
+AUTH_HEADERS = {
+    "Authorization": f"Bearer {AUTH_TOKEN}",
+    "Content-Type": "application/json",
+}
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -112,7 +134,12 @@ def test_fhe_encrypt():
     if not _check_service(FHE_SERVICE_URL):
         return SKIP, "FHE service not running"
     values = [1000.0, 2000.0, 3000.0]
-    r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=30)
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": values},
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
     if not r.ok:
         return FAIL, f"HTTP {r.status_code}: {r.text}"
     ct = r.json().get("ciphertext")
@@ -130,7 +157,10 @@ def test_fhe_decrypt_round_trip():
 
     # Encrypt
     enc_r = requests.post(
-        f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": original}, timeout=30
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": original},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     if not enc_r.ok:
         return FAIL, f"Encryption failed: {enc_r.text}"
@@ -138,7 +168,10 @@ def test_fhe_decrypt_round_trip():
 
     # Decrypt
     dec_r = requests.post(
-        f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ct}, timeout=30
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": ct},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     if not dec_r.ok:
         return FAIL, f"Decryption failed: {dec_r.text}"
@@ -159,7 +192,12 @@ def test_fhe_encrypt_validation_empty():
     """FHE service rejects empty values list."""
     if not _check_service(FHE_SERVICE_URL):
         return SKIP, "FHE service not running"
-    r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": []}, timeout=10)
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": []},
+        headers=AUTH_HEADERS,
+        timeout=10,
+    )
     if r.status_code == 400:
         return PASS, "Correctly rejected empty list with 400"
     return FAIL, f"Expected 400, got {r.status_code}: {r.text}"
@@ -172,6 +210,7 @@ def test_fhe_encrypt_validation_non_numbers():
     r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": ["not", "a", "number"]},
+        headers=AUTH_HEADERS,
         timeout=10,
     )
     if r.status_code == 400:
@@ -186,6 +225,7 @@ def test_fhe_decrypt_invalid_ciphertext():
     r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": "not-valid-base64!!!"},
+        headers=AUTH_HEADERS,
         timeout=10,
     )
     if r.status_code == 400:
@@ -216,7 +256,12 @@ def test_cloud_sum_endpoint():
 
     # Encrypt 3 values via FHE service
     values = [100.0, 200.0, 300.0]
-    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=30)
+    enc_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": values},
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
     if not enc_r.ok:
         return FAIL, f"Encryption failed: {enc_r.text}"
     ct_b64 = enc_r.json()["ciphertext"]
@@ -252,6 +297,7 @@ def test_cloud_sum_endpoint():
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": resp_json["ciphertext"]},
+        headers=AUTH_HEADERS,
         timeout=30,
     )
     if not dec_r.ok:
@@ -353,7 +399,10 @@ def test_e2e_trusted_side_average_13_loans():
 
     # 1. Encrypt via FHE service
     enc_r = requests.post(
-        f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=60
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": values},
+        headers=AUTH_HEADERS,
+        timeout=60,
     )
     if not enc_r.ok:
         return FAIL, f"Encryption failed: {enc_r.text}"
@@ -385,7 +434,10 @@ def test_e2e_trusted_side_average_13_loans():
 
     # 5. Decrypt sum via FHE service
     dec_r = requests.post(
-        f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": sum_ct_b64}, timeout=30
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": sum_ct_b64},
+        headers=AUTH_HEADERS,
+        timeout=30,
     )
     if not dec_r.ok:
         return FAIL, f"Decryption failed: {dec_r.text}"
@@ -407,6 +459,7 @@ def test_e2e_trusted_side_average_13_loans():
             dec_leg = requests.post(
                 f"{FHE_SERVICE_URL}/fhe/decrypt",
                 json={"ciphertext": leg_r.json()["ciphertext"]},
+                headers=AUTH_HEADERS,
                 timeout=30,
             )
             if dec_leg.ok:
@@ -437,7 +490,12 @@ def test_e2e_single_loan_average():
     values = [42500.0]
     expected_average = values[0]
 
-    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": values}, timeout=30)
+    enc_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": values},
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
     if not enc_r.ok:
         return FAIL, f"Encryption failed: {enc_r.text}"
 
@@ -460,6 +518,7 @@ def test_e2e_single_loan_average():
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": sum_r.json()["ciphertext"]},
+        headers=AUTH_HEADERS,
         timeout=30,
     )
     if not dec_r.ok:
@@ -504,7 +563,12 @@ def test_e2e_total_balance_13_loans():
     ]
     expected_sum = sum(balances)
 
-    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    enc_r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": balances},
+        headers=AUTH_HEADERS,
+        timeout=30,
+    )
     if not enc_r.ok:
         return FAIL, f"Encryption failed: {enc_r.text}"
 
@@ -527,6 +591,7 @@ def test_e2e_total_balance_13_loans():
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": sum_r.json()["ciphertext"]},
+        headers=AUTH_HEADERS,
         timeout=30,
     )
     if not dec_r.ok:
@@ -749,8 +814,8 @@ def test_cloud_weighted_sum_endpoint():
     expected_den  = 900.0 + 100.0                # 1000.0
     expected_rate = expected_num / expected_den   # 3.7
 
-    enc_r  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates},    timeout=30)
-    enc_b  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    enc_r  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates}, headers=AUTH_HEADERS, timeout=30)
+    enc_b  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, headers=AUTH_HEADERS, timeout=30)
     if not enc_r.ok or not enc_b.ok:
         return FAIL, "Encryption failed"
 
@@ -772,8 +837,8 @@ def test_cloud_weighted_sum_endpoint():
     if "numerator_ciphertext" not in ws_data or "denominator_ciphertext" not in ws_data:
         return FAIL, f"Response missing ciphertexts: {ws_data}"
 
-    dec_num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["numerator_ciphertext"]}, timeout=30)
-    dec_den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["denominator_ciphertext"]}, timeout=30)
+    dec_num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["numerator_ciphertext"]}, headers=AUTH_HEADERS, timeout=30)
+    dec_den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["denominator_ciphertext"]}, headers=AUTH_HEADERS, timeout=30)
     if not dec_num.ok or not dec_den.ok:
         return FAIL, "Decryption failed"
 
@@ -792,7 +857,7 @@ def test_cloud_weighted_sum_rejects_private_context():
     if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
         return SKIP, "Requires FHE service and Docker cloud"
 
-    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": [5.0]}, timeout=30)
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": [5.0]}, headers=AUTH_HEADERS, timeout=30)
     if not enc_r.ok:
         return SKIP, "Could not encrypt test value"
     up = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
@@ -830,9 +895,9 @@ def test_e2e_weighted_average_rate_controlled():
     expected = (3.0 * 900.0 + 10.0 * 100.0) / (900.0 + 100.0)  # 3.7
     simple   = sum(rates) / len(rates)                           # 6.5
 
-    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates}, timeout=30)
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates}, headers=AUTH_HEADERS, timeout=30)
     up_r  = requests.post(f"{CLOUD_URL}/api/encrypted-data",  json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
-    enc_b = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    enc_b = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, headers=AUTH_HEADERS, timeout=30)
     up_b  = requests.post(f"{CLOUD_URL}/api/encrypted-data",  json={"ciphertext": enc_b.json()["ciphertext"]}, timeout=30)
 
     ctx_b64 = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10).json()["public_context"]
@@ -844,8 +909,8 @@ def test_e2e_weighted_average_rate_controlled():
     if not ws.ok:
         return FAIL, f"Weighted sum failed: {ws.text}"
 
-    num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["numerator_ciphertext"]}, timeout=30).json()["values"][0]
-    den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["denominator_ciphertext"]}, timeout=30).json()["values"][0]
+    num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["numerator_ciphertext"]}, headers=AUTH_HEADERS, timeout=30).json()["values"][0]
+    den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["denominator_ciphertext"]}, headers=AUTH_HEADERS, timeout=30).json()["values"][0]
     rate = num / den
     err  = abs(rate - expected)
     is_weighted = abs(rate - simple) > 0.001
@@ -979,13 +1044,214 @@ def test_backend_analytics_weighted_rate_closed_404():
 
 
 # ---------------------------------------------------------------------------
+# Tests — Feature 2: Persistent FHE Key Management & Authentication
+# ---------------------------------------------------------------------------
+
+def test_fhe_encrypt_rejects_unauthorized():
+    """FHE service /fhe/encrypt returns 401 when no auth header is provided."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": [100.0]},
+        timeout=10,
+    )
+    if r.status_code == 401:
+        return PASS, "Correctly rejected unauthenticated request with 401"
+    return FAIL, f"Expected 401, got {r.status_code}: {r.text}"
+
+
+def test_fhe_encrypt_rejects_invalid_token():
+    """FHE service /fhe/encrypt returns 401 when invalid Bearer token is provided."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": [100.0]},
+        headers={"Authorization": "Bearer invalid_secret_token_12345"},
+        timeout=10,
+    )
+    if r.status_code == 401:
+        return PASS, "Correctly rejected invalid token with 401"
+    return FAIL, f"Expected 401, got {r.status_code}: {r.text}"
+
+
+def test_fhe_decrypt_rejects_unauthorized():
+    """FHE service /fhe/decrypt returns 401 when no auth header is provided."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": "dGVzdA=="},
+        timeout=10,
+    )
+    if r.status_code == 401:
+        return PASS, "Correctly rejected unauthenticated request with 401"
+    return FAIL, f"Expected 401, got {r.status_code}: {r.text}"
+
+
+def test_fhe_decrypt_rejects_invalid_token():
+    """FHE service /fhe/decrypt returns 401 when invalid Bearer token is provided."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/decrypt",
+        json={"ciphertext": "dGVzdA=="},
+        headers={"Authorization": "Bearer bad_token_98765"},
+        timeout=10,
+    )
+    if r.status_code == 401:
+        return PASS, "Correctly rejected invalid token with 401"
+    return FAIL, f"Expected 401, got {r.status_code}: {r.text}"
+
+
+def test_fhe_custom_header_auth():
+    """FHE service accepts authentication via X-FHE-Auth-Token header."""
+    if not _check_service(FHE_SERVICE_URL):
+        return SKIP, "FHE service not running"
+    r = requests.post(
+        f"{FHE_SERVICE_URL}/fhe/encrypt",
+        json={"values": [500.0]},
+        headers={"X-FHE-Auth-Token": AUTH_TOKEN},
+        timeout=30,
+    )
+    if r.ok and "ciphertext" in r.json():
+        return PASS, "Authenticated successfully via X-FHE-Auth-Token"
+    return FAIL, f"Expected 200, got {r.status_code}: {r.text}"
+
+
+def test_fhe_constant_time_token_verification():
+    """verify_auth_token performs constant-time validation and rejects invalid/empty tokens."""
+    token = "abcdef0123456789abcdef0123456789"
+    if not verify_auth_token(token, token):
+        return FAIL, "Failed to verify identical tokens"
+    if verify_auth_token("wrong_token", token):
+        return FAIL, "Incorrectly verified mismatched token"
+    if verify_auth_token(None, token):
+        return FAIL, "Incorrectly verified None token"
+    if verify_auth_token("", token):
+        return FAIL, "Incorrectly verified empty token"
+    return PASS, "verify_auth_token passed exact, mismatch, None, and empty checks"
+
+
+def test_fhe_key_persistence_and_reload():
+    """
+    Verify CKKS key persistence: context created in a directory is saved,
+    reloaded from disk, and successfully decrypts ciphertexts produced before reload.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        # 1. Create fresh context in isolated directory
+        ctx1, pub_bytes1 = load_or_create_ckks_context(tmp_dir)
+        key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
+        pub_file = os.path.join(tmp_dir, PUBLIC_CTX_FILE_NAME)
+
+        if not os.path.exists(key_file) or os.path.getsize(key_file) == 0:
+            return FAIL, f"Key file {key_file} was not created"
+        if not os.path.exists(pub_file) or os.path.getsize(pub_file) == 0:
+            return FAIL, f"Public context file {pub_file} was not created"
+
+        # 2. Encrypt test vector
+        test_values = [42500.0, 18500.5, 99000.0]
+        enc_vec = ts.ckks_vector(ctx1, test_values)
+        ct_bytes = enc_vec.serialize()
+
+        # 3. Reload context from disk (simulating service restart)
+        ctx2, pub_bytes2 = load_or_create_ckks_context(tmp_dir)
+        if not ctx2.is_private():
+            return FAIL, "Reloaded context does not have private key"
+
+        # 4. Decrypt pre-restart ciphertext with reloaded context
+        dec_vec = ts.ckks_vector_from(ctx2, ct_bytes)
+        decrypted = dec_vec.decrypt()
+
+        errors = [abs(a - b) for a, b in zip(test_values, decrypted)]
+        if any(e > 0.01 for e in errors):
+            return FAIL, f"Decrypted values differ from original: errors={errors}"
+
+        return PASS, (
+            f"Key saved ({os.path.getsize(key_file)} bytes), reloaded, "
+            f"and decrypted pre-restart ciphertext with max error {max(errors):.8f}"
+        )
+
+
+def test_fhe_corrupted_key_fails_safely():
+    """
+    Verify fail-safe behavior: corrupted key file raises RuntimeError and is NEVER overwritten.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
+        corrupted_data = b"CORRUPTED_KEY_DATA_CANNOT_BE_DECRYPTED_OR_DESERIALIZED"
+        with open(key_file, "wb") as f:
+            f.write(corrupted_data)
+
+        try:
+            load_or_create_ckks_context(tmp_dir)
+            return FAIL, "Expected RuntimeError on corrupted key file, but call succeeded"
+        except RuntimeError as exc:
+            # Verify the corrupted file was NOT overwritten
+            with open(key_file, "rb") as f:
+                content_after = f.read()
+            if content_after != corrupted_data:
+                return FAIL, "Corrupted key file was overwritten! Fail-safe invariant violated."
+            return PASS, f"Correctly raised RuntimeError without overwriting: {exc}"
+        except Exception as exc:
+            return FAIL, f"Expected RuntimeError, got {type(exc).__name__}: {exc}"
+
+
+def test_fhe_empty_key_fails_safely():
+    """
+    Verify fail-safe behavior: 0-byte key file raises RuntimeError and is NEVER overwritten.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
+        with open(key_file, "wb") as f:
+            pass  # 0 bytes
+
+        try:
+            load_or_create_ckks_context(tmp_dir)
+            return FAIL, "Expected RuntimeError on 0-byte key file, but call succeeded"
+        except RuntimeError as exc:
+            if os.path.getsize(key_file) != 0:
+                return FAIL, "Empty key file was overwritten! Fail-safe invariant violated."
+            return PASS, f"Correctly raised RuntimeError for 0-byte file: {exc}"
+        except Exception as exc:
+            return FAIL, f"Expected RuntimeError, got {type(exc).__name__}: {exc}"
+
+
+def test_fhe_dpapi_protection_at_rest():
+    """
+    Verify that saved key file is DPAPI-protected (not plaintext serialized context).
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ctx, _ = load_or_create_ckks_context(tmp_dir)
+        key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
+        with open(key_file, "rb") as f:
+            encrypted_bytes = f.read()
+
+        # The encrypted blob must NOT deserialize directly as a TenSEAL context
+        try:
+            ts.context_from(encrypted_bytes)
+            return FAIL, "Key file was stored as plaintext serialized context, not DPAPI encrypted"
+        except Exception:
+            pass  # Expected: raw encrypted blob is not a valid TenSEAL context
+
+        # DPAPI unprotect must succeed and produce a valid private context
+        raw_decrypted = dpapi_unprotect(encrypted_bytes)
+        restored_ctx = ts.context_from(raw_decrypted)
+        if not restored_ctx.is_private():
+            return FAIL, "Restored context does not contain secret key"
+
+        return PASS, f"Key file ({len(encrypted_bytes)} bytes) is encrypted at rest with DPAPI"
+
+
+# ---------------------------------------------------------------------------
 # Test runner
 # ---------------------------------------------------------------------------
 
 def main():
     print()
     print("=" * 60)
-    print("  Feature 1, 3, 4 & 5 — FHE Analytics Test Suite")
+    print("  Feature 1, 2, 3, 4 & 5 — FHE Analytics Test Suite")
     print("=" * 60)
 
     sections = [
@@ -998,6 +1264,18 @@ def main():
             ("Reject empty values list", test_fhe_encrypt_validation_empty),
             ("Reject non-numeric values", test_fhe_encrypt_validation_non_numbers),
             ("Reject invalid ciphertext on decrypt", test_fhe_decrypt_invalid_ciphertext),
+        ]),
+        ("Feature 2: Persistent Key Management & Authentication", [
+            ("Reject unauthorized /fhe/encrypt (401)", test_fhe_encrypt_rejects_unauthorized),
+            ("Reject invalid token /fhe/encrypt (401)", test_fhe_encrypt_rejects_invalid_token),
+            ("Reject unauthorized /fhe/decrypt (401)", test_fhe_decrypt_rejects_unauthorized),
+            ("Reject invalid token /fhe/decrypt (401)", test_fhe_decrypt_rejects_invalid_token),
+            ("Authenticate via X-FHE-Auth-Token header", test_fhe_custom_header_auth),
+            ("Constant-time token verification", test_fhe_constant_time_token_verification),
+            ("CKKS key persistence and reload (cross-restart decryption)", test_fhe_key_persistence_and_reload),
+            ("Fail-safe: Corrupted key raises RuntimeError (no overwrite)", test_fhe_corrupted_key_fails_safely),
+            ("Fail-safe: 0-byte key raises RuntimeError (no overwrite)", test_fhe_empty_key_fails_safely),
+            ("Data protection at rest via Windows DPAPI", test_fhe_dpapi_protection_at_rest),
         ]),
         ("Docker Cloud API (port 5000)", [
             ("Health check", test_cloud_health),
