@@ -122,8 +122,47 @@ def get_loan_balances(status: str) -> list[float]:
     return [float(row[0]) for row in rows]
 
 
-# ---------------------------------------------------------------------------
-# FHE Service helpers
+def get_rates_and_balances(status: str) -> tuple[list[float], list[float]]:
+    """
+    Return (interest_rates, loan_balances) for loans matching the given status.
+
+    Both lists are ordered by loan_id so each index position corresponds to the
+    same loan — row alignment is essential for element-wise FHE multiplication.
+
+    Only rows where BOTH interest_rate AND loan_balance are non-null are returned.
+
+    Args:
+        status: 'active', 'closed', or 'all' (already validated by caller).
+
+    Returns:
+        A 2-tuple (rates, balances). Both lists have the same length. May be
+        empty if no matching loans exist.
+
+    Note:
+        interest_rate is stored as a percentage (e.g. 5.25, not 0.0525).
+        The weighted average result is therefore in percentage points.
+    """
+    with connect_db() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT interest_rate, loan_balance
+                FROM public.loan
+                WHERE interest_rate IS NOT NULL
+                  AND loan_balance IS NOT NULL
+                  AND (
+                      %s = 'all'
+                      OR LOWER(TRIM(status)) = %s
+                  )
+                ORDER BY loan_id;
+            """, (status, status))
+            rows = cursor.fetchall()
+
+    rates = [float(row[0]) for row in rows]
+    balances = [float(row[1]) for row in rows]
+    return rates, balances
+
+
+
 #
 # These functions call the local FHE Processing Service (port 5002).
 # They handle serialization so the rest of the code works with plain
@@ -269,6 +308,52 @@ def cloud_compute_sum(data_id: str, public_context_b64: str) -> str:
     return result["ciphertext"]  # base64 string
 
 
+def cloud_compute_weighted_sum(
+    rates_id: str,
+    balances_id: str,
+    public_context_b64: str,
+) -> tuple[str, str]:
+    """
+    Ask the Docker cloud to compute the encrypted weighted sum for interest rate.
+
+    The cloud performs:
+        enc_products   = enc_rates * enc_balances   (ciphertext x ciphertext)
+        enc_numerator  = enc_products.sum()          SUM(rate * balance)
+        enc_denominator = enc_balances.sum()         SUM(balance)
+
+    Both are returned as base64-encoded ciphertexts. No plaintext values,
+    no loan count, and no secret key leave the trusted environment.
+
+    Args:
+        rates_id:           UUID of the stored encrypted interest rates ciphertext.
+        balances_id:        UUID of the stored encrypted loan balances ciphertext.
+        public_context_b64: Base64-encoded public CKKS context (with relin + galois keys).
+
+    Returns:
+        A 2-tuple (numerator_ciphertext_b64, denominator_ciphertext_b64).
+
+    Raises:
+        requests.RequestException: If the cloud is unreachable.
+        ValueError: If the cloud returns an error response.
+    """
+    response = requests.post(
+        f"{CLOUD_URL}/api/compute/weighted-sum",
+        json={
+            "rates_id": rates_id,
+            "balances_id": balances_id,
+            "public_context": public_context_b64,
+        },
+        timeout=180,
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if "error" in result:
+        raise ValueError(f"Cloud weighted-sum error: {result['error']}")
+
+    return result["numerator_ciphertext"], result["denominator_ciphertext"]
+
+
 def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> str:
     """
     [Legacy] Ask the Docker cloud to compute the encrypted average.
@@ -407,6 +492,95 @@ def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
     return float(decrypted_sum)
 
 
+def calculate_fhe_weighted_average_rate(
+    rates: list[float],
+    balances: list[float],
+) -> float:
+    """
+    Calculate the balance-weighted average interest rate using FHE.
+
+    Formula: SUM(rate × balance) / SUM(balance)
+
+    Workflow (Feature 5):
+      1. Verify non-empty inputs and matching lengths in the trusted environment
+      2. Encrypt interest rates via the FHE service (port 5002)
+      3. Encrypt loan balances via the FHE service (port 5002)
+      4. Upload both ciphertexts to the Docker cloud (port 5000)
+      5. Fetch the public context from the FHE service (no secret key)
+         The context includes relinearization keys (required for ctxt × ctxt)
+         and Galois keys (required for .sum() rotations)
+      6. Ask the cloud to perform:
+           a. element-wise encrypted multiplication (rates × balances)
+           b. encrypted sum of the products (numerator)
+           c. encrypted sum of the balances (denominator)
+         The cloud receives neither plaintext values nor the secret key.
+      7. Decrypt both results (numerator, denominator) via the FHE service
+      8. Divide decrypted numerator by decrypted denominator in the trusted backend
+
+    The result is in percentage points (matching the stored representation of
+    interest_rate in the database, e.g., 5.25 means 5.25%).
+
+    Args:
+        rates:    Non-empty list of plaintext interest rates (percentage points).
+        balances: Non-empty list of plaintext loan balances (USD), same length as rates.
+
+    Returns:
+        Balance-weighted average interest rate as a float (percentage points).
+
+    Raises:
+        ValueError: If inputs are empty, lengths mismatch, or balance sum is zero.
+        requests.RequestException: On communication failure with services.
+    """
+    if len(rates) == 0:
+        raise ValueError("Cannot calculate weighted average of an empty loan list")
+
+    if len(rates) != len(balances):
+        raise ValueError(
+            f"rates and balances must have the same length "
+            f"(got {len(rates)} rates and {len(balances)} balances)"
+        )
+
+    if sum(balances) == 0 or all(b == 0 for b in balances):
+        raise ValueError(
+            "Total outstanding balance is zero; "
+            "weighted average interest rate is undefined"
+        )
+
+    # Step 1: Encrypt both vectors via FHE service
+    rates_ciphertext_b64 = fhe_encrypt(rates)
+    balances_ciphertext_b64 = fhe_encrypt(balances)
+
+    # Step 2: Upload both ciphertexts to cloud (separately)
+    rates_id = cloud_store_ciphertext(rates_ciphertext_b64)
+    balances_id = cloud_store_ciphertext(balances_ciphertext_b64)
+
+    # Step 3: Fetch public context (includes relin keys for multiplication)
+    public_context_b64 = fhe_public_context()
+
+    # Step 4: Cloud computes enc(SUM(rate×balance)) and enc(SUM(balance))
+    numerator_b64, denominator_b64 = cloud_compute_weighted_sum(
+        rates_id=rates_id,
+        balances_id=balances_id,
+        public_context_b64=public_context_b64,
+    )
+
+    # Step 5: Decrypt both results in the trusted environment
+    numerator_values = fhe_decrypt(numerator_b64)
+    denominator_values = fhe_decrypt(denominator_b64)
+
+    decrypted_numerator = numerator_values[0]    # SUM(rate × balance)
+    decrypted_denominator = denominator_values[0]  # SUM(balance)
+
+    # Step 6: Trusted-side division
+    if abs(decrypted_denominator) < 0.01:
+        raise ValueError(
+            "Total outstanding balance is effectively zero; "
+            "weighted average interest rate is undefined"
+        )
+
+    return float(decrypted_numerator / decrypted_denominator)
+
+
 # ---------------------------------------------------------------------------
 # Flask endpoints
 # ---------------------------------------------------------------------------
@@ -458,28 +632,31 @@ def get_analytics():
 
     Request body:
         {
-            "operation": "total_balance", // or "average_loan_amount"
-            "loan_status": "active"       // or "closed" or "all"
+            "operation": "average_interest_rate",  // or others below
+            "loan_status": "active"                // or "closed" or "all"
         }
 
     Supported operations:
-        - "average_loan_amount": Average of all loan_amount values (FHE)
-        - "total_balance": Total of all loan_balance values (FHE)
-        - "outstanding_balance": Alias for total_balance (FHE)
+        - "average_loan_amount":             Average of loan_amount values (FHE, trusted division)
+        - "total_balance":                   Sum of loan_balance values (FHE)
+        - "outstanding_balance":             Alias for total_balance (FHE)
+        - "average_interest_rate":           Balance-weighted avg interest rate (FHE, trusted division)
+        - "weighted_average_interest_rate":  Alias for average_interest_rate
 
     Success response (200):
         {
             "success": true,
             "loan_status": "active",
-            "operation": "total_balance",
-            "result": 990605.00,
-            "unit": "USD",
+            "operation": "average_interest_rate",
+            "result": 5.4395,
+            "unit": "%",
             "loan_count": 13,
             "approximate": true
         }
 
     The "approximate" field indicates this result was produced by FHE and may
-    differ from an exact plaintext calculation by a small amount (sub-cent).
+    differ from an exact plaintext calculation by a small amount.
+    Interest rate results are in percentage points (e.g. 5.44 means 5.44%).
     """
     data = request.get_json(silent=True)
 
@@ -497,7 +674,11 @@ def get_analytics():
     if status not in ("active", "closed", "all"):
         return jsonify({"error": "Invalid loan status"}), 400
 
-    if operation not in ("average_loan_amount", "total_balance", "outstanding_balance"):
+    _INTEREST_RATE_OPS = ("average_interest_rate", "weighted_average_interest_rate")
+    _BALANCE_OPS = ("total_balance", "outstanding_balance")
+    _SUPPORTED = ("average_loan_amount",) + _BALANCE_OPS + _INTEREST_RATE_OPS
+
+    if operation not in _SUPPORTED:
         return jsonify({
             "error": "Operation not implemented yet"
         }), 400
@@ -512,8 +693,9 @@ def get_analytics():
                 }), 404
             result = calculate_fhe_average(records)
             unit = "USD"
+            loan_count = len(records)
 
-        elif operation in ("total_balance", "outstanding_balance"):
+        elif operation in _BALANCE_OPS:
             records = get_loan_balances(status)
             if not records:
                 return jsonify({
@@ -522,15 +704,27 @@ def get_analytics():
                 }), 404
             result = calculate_fhe_total_balance(records)
             unit = "USD"
+            loan_count = len(records)
+
+        elif operation in _INTEREST_RATE_OPS:
+            rates, balances = get_rates_and_balances(status)
+            if not rates:
+                return jsonify({
+                    "success": False,
+                    "error": "No matching loan records",
+                }), 404
+            result = calculate_fhe_weighted_average_rate(rates, balances)
+            unit = "%"
+            loan_count = len(rates)
 
         # Return decrypted result to frontend
         return jsonify({
             "success": True,
             "loan_status": status,
             "operation": operation,
-            "result": round(result, 2),
+            "result": round(result, 4),
             "unit": unit,
-            "loan_count": len(records),
+            "loan_count": loan_count,
             "approximate": True,
         })
 
@@ -544,12 +738,17 @@ def get_analytics():
             "error": "A required service is unavailable"
         }), 502
 
-    except (ValueError, TypeError, RuntimeError, KeyError):
+    except ValueError as exc:
+        app.logger.exception("Computation error")
+        return jsonify({
+            "error": str(exc)
+        }), 400
+
+    except (TypeError, RuntimeError, KeyError):
         app.logger.exception("FHE computation failed")
         return jsonify({
             "error": "FHE computation failed"
         }), 500
-
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5001)

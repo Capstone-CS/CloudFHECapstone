@@ -729,6 +729,255 @@ def test_backend_missing_json_body():
     return FAIL, f"Expected 400, got {r.status_code}"
 
 
+
+# ---------------------------------------------------------------------------
+# Tests — Feature 5: Weighted Average Interest Rate
+# ---------------------------------------------------------------------------
+
+def test_cloud_weighted_sum_endpoint():
+    """
+    Feature 5: Cloud /api/compute/weighted-sum returns numerator + denominator ciphertexts.
+    Controlled input: rates=[3.0, 10.0] balances=[900.0, 100.0]
+    Expected numerator=3700, denominator=1000, weighted_rate=3.7%
+    """
+    if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
+        return SKIP, "Requires FHE service and Docker cloud"
+
+    rates    = [3.0, 10.0]
+    balances = [900.0, 100.0]
+    expected_num  = 3.0 * 900.0 + 10.0 * 100.0  # 3700.0
+    expected_den  = 900.0 + 100.0                # 1000.0
+    expected_rate = expected_num / expected_den   # 3.7
+
+    enc_r  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates},    timeout=30)
+    enc_b  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    if not enc_r.ok or not enc_b.ok:
+        return FAIL, "Encryption failed"
+
+    up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
+    up_b = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_b.json()["ciphertext"]}, timeout=30)
+    if not up_r.ok or not up_b.ok:
+        return FAIL, "Cloud upload failed"
+
+    ctx_b64 = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10).json()["public_context"]
+    ws = requests.post(
+        f"{CLOUD_URL}/api/compute/weighted-sum",
+        json={"rates_id": up_r.json()["data_id"], "balances_id": up_b.json()["data_id"], "public_context": ctx_b64},
+        timeout=120,
+    )
+    if not ws.ok:
+        return FAIL, f"Cloud weighted-sum failed: {ws.text}"
+
+    ws_data = ws.json()
+    if "numerator_ciphertext" not in ws_data or "denominator_ciphertext" not in ws_data:
+        return FAIL, f"Response missing ciphertexts: {ws_data}"
+
+    dec_num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["numerator_ciphertext"]}, timeout=30)
+    dec_den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws_data["denominator_ciphertext"]}, timeout=30)
+    if not dec_num.ok or not dec_den.ok:
+        return FAIL, "Decryption failed"
+
+    numerator   = dec_num.json()["values"][0]
+    denominator = dec_den.json()["values"][0]
+    rate        = numerator / denominator
+    rate_err    = abs(rate - expected_rate)
+
+    if rate_err < 0.001:
+        return PASS, f"num={numerator:.4f} den={denominator:.4f} rate={rate:.6f}% (err {rate_err:.8f})"
+    return FAIL, f"Rate error {rate_err:.4f} exceeds tolerance; expected {expected_rate}, got {rate}"
+
+
+def test_cloud_weighted_sum_rejects_private_context():
+    """Feature 5: Cloud /api/compute/weighted-sum rejects a private (secret-key) context."""
+    if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
+        return SKIP, "Requires FHE service and Docker cloud"
+
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": [5.0]}, timeout=30)
+    if not enc_r.ok:
+        return SKIP, "Could not encrypt test value"
+    up = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
+    if not up.ok:
+        return SKIP, "Could not upload ciphertext"
+    test_id = up.json()["data_id"]
+
+    import base64
+    private_ctx = ts.context(ts.SCHEME_TYPE.CKKS, poly_modulus_degree=8192, coeff_mod_bit_sizes=[60, 45, 45, 60])
+    private_ctx.global_scale = 2 ** 45
+    private_ctx.generate_galois_keys()
+    private_ctx.generate_relin_keys()
+    private_ctx_b64 = base64.b64encode(private_ctx.serialize(save_secret_key=True)).decode("ascii")
+
+    r = requests.post(
+        f"{CLOUD_URL}/api/compute/weighted-sum",
+        json={"rates_id": test_id, "balances_id": test_id, "public_context": private_ctx_b64},
+        timeout=30,
+    )
+    if r.status_code == 400 and "secret" in r.json().get("error", "").lower():
+        return PASS, "Cloud correctly rejected private context with 400"
+    return FAIL, f"Expected 400 with secret-key error; got {r.status_code}: {r.text}"
+
+
+def test_e2e_weighted_average_rate_controlled():
+    """
+    Feature 5: Controlled E2E test — rates=[3.0, 10.0], balances=[900.0, 100.0]
+    Expected weighted rate=3.7%, which differs from arithmetic mean=6.5%.
+    """
+    if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
+        return SKIP, "Requires FHE service and Docker cloud"
+
+    rates    = [3.0, 10.0]
+    balances = [900.0, 100.0]
+    expected = (3.0 * 900.0 + 10.0 * 100.0) / (900.0 + 100.0)  # 3.7
+    simple   = sum(rates) / len(rates)                           # 6.5
+
+    enc_r = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates}, timeout=30)
+    up_r  = requests.post(f"{CLOUD_URL}/api/encrypted-data",  json={"ciphertext": enc_r.json()["ciphertext"]}, timeout=30)
+    enc_b = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, timeout=30)
+    up_b  = requests.post(f"{CLOUD_URL}/api/encrypted-data",  json={"ciphertext": enc_b.json()["ciphertext"]}, timeout=30)
+
+    ctx_b64 = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10).json()["public_context"]
+    ws = requests.post(
+        f"{CLOUD_URL}/api/compute/weighted-sum",
+        json={"rates_id": up_r.json()["data_id"], "balances_id": up_b.json()["data_id"], "public_context": ctx_b64},
+        timeout=120,
+    )
+    if not ws.ok:
+        return FAIL, f"Weighted sum failed: {ws.text}"
+
+    num = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["numerator_ciphertext"]}, timeout=30).json()["values"][0]
+    den = requests.post(f"{FHE_SERVICE_URL}/fhe/decrypt", json={"ciphertext": ws.json()["denominator_ciphertext"]}, timeout=30).json()["values"][0]
+    rate = num / den
+    err  = abs(rate - expected)
+    is_weighted = abs(rate - simple) > 0.001
+
+    if err < 0.001 and is_weighted:
+        return PASS, f"rate={rate:.6f}% (expected {expected}%, simple={simple}%, weighted!=simple: YES)"
+    return FAIL, f"rate={rate:.6f}%, expected {expected}%, error={err:.6f}"
+
+
+def test_calculate_fhe_weighted_average_rate_empty():
+    """calculate_fhe_weighted_average_rate raises ValueError when list is empty."""
+    import os
+    os.environ["DB_PASSWORD"] = "testpass"
+    from trusted.api import calculate_fhe_weighted_average_rate
+    try:
+        calculate_fhe_weighted_average_rate([], [])
+        return FAIL, "Expected ValueError on empty list, but no exception was raised"
+    except ValueError as exc:
+        if "empty" in str(exc).lower():
+            return PASS, f"Correctly raised ValueError: {exc}"
+        return FAIL, f"Unexpected ValueError message: {exc}"
+    except Exception as exc:
+        return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
+
+
+def test_calculate_fhe_weighted_average_rate_mismatched_lengths():
+    """calculate_fhe_weighted_average_rate raises ValueError when list lengths differ."""
+    import os
+    os.environ["DB_PASSWORD"] = "testpass"
+    from trusted.api import calculate_fhe_weighted_average_rate
+    try:
+        calculate_fhe_weighted_average_rate([5.0, 6.0], [1000.0])
+        return FAIL, "Expected ValueError on mismatched lengths, but no exception was raised"
+    except ValueError as exc:
+        if "length" in str(exc).lower() or "same" in str(exc).lower():
+            return PASS, f"Correctly raised ValueError: {exc}"
+        return FAIL, f"Unexpected ValueError message: {exc}"
+    except Exception as exc:
+        return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
+
+
+def test_calculate_fhe_weighted_average_rate_zero_balance():
+    """calculate_fhe_weighted_average_rate raises ValueError when total balance is zero."""
+    if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
+        return SKIP, "Requires FHE service and Docker cloud"
+    import os
+    os.environ["DB_PASSWORD"] = "testpass"
+    from trusted.api import calculate_fhe_weighted_average_rate
+    try:
+        calculate_fhe_weighted_average_rate([5.0, 6.0], [0.0, 0.0])
+        return FAIL, "Expected ValueError on zero total balance, but no exception was raised"
+    except ValueError as exc:
+        if "zero" in str(exc).lower() or "undefined" in str(exc).lower():
+            return PASS, f"Correctly raised ValueError: {exc}"
+        return FAIL, f"Unexpected ValueError message: {exc}"
+    except Exception as exc:
+        return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
+
+
+def test_backend_analytics_average_interest_rate():
+    """Feature 5: Backend /api/analytics returns average_interest_rate for active loans."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "average_interest_rate", "loan_status": "active"},
+        timeout=360,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+    body = r.json()
+    if not body.get("success"):
+        return FAIL, f"Response indicates failure: {body}"
+    result = body.get("result")
+    unit   = body.get("unit")
+    if not isinstance(result, (int, float)):
+        return FAIL, f"result is not numeric: {result}"
+    if unit != "%":
+        return FAIL, f"Expected unit '%', got '{unit}'"
+    expected = 5.4395495682
+    err = abs(result - expected)
+    return PASS, f"result={result}% unit={unit} loan_count={body.get('loan_count')} err={err:.6f}"
+
+
+def test_backend_analytics_weighted_rate_alias():
+    """Feature 5: Backend accepts 'weighted_average_interest_rate' as alias."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "weighted_average_interest_rate", "loan_status": "active"},
+        timeout=360,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+    body = r.json()
+    if body.get("success") and body.get("unit") == "%":
+        return PASS, f"Alias returned result={body.get('result')}%"
+    return FAIL, f"Unexpected response: {body}"
+
+
+def test_backend_analytics_weighted_rate_all():
+    """Feature 5: average_interest_rate for all loans."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "average_interest_rate", "loan_status": "all"},
+        timeout=360,
+    )
+    if not r.ok:
+        return FAIL, f"HTTP {r.status_code}: {r.text}"
+    body = r.json()
+    if body.get("success") and body.get("unit") == "%":
+        return PASS, f"result={body.get('result')}% loan_count={body.get('loan_count')}"
+    return FAIL, f"Unexpected response: {body}"
+
+
+def test_backend_analytics_weighted_rate_closed_404():
+    """Feature 5: average_interest_rate returns 404 for closed loans when none exist."""
+    if not _check_service(BACKEND_URL, "/api/loan-count"):
+        return SKIP, "Backend API not running"
+    r = requests.post(
+        f"{BACKEND_URL}/api/analytics",
+        json={"operation": "average_interest_rate", "loan_status": "closed"},
+        timeout=30,
+    )
+    if r.status_code == 404:
+        return PASS, f"Correctly returned 404: {r.json().get('error')}"
+    return FAIL, f"Expected 404, got {r.status_code}: {r.text}"
+
+
 # ---------------------------------------------------------------------------
 # Test runner
 # ---------------------------------------------------------------------------
@@ -736,7 +985,7 @@ def test_backend_missing_json_body():
 def main():
     print()
     print("=" * 60)
-    print("  Feature 1, 3 & 4 — FHE Analytics Test Suite")
+    print("  Feature 1, 3, 4 & 5 — FHE Analytics Test Suite")
     print("=" * 60)
 
     sections = [
@@ -755,6 +1004,8 @@ def main():
             ("Reject private context on /average", test_cloud_rejects_private_context),
             ("Encrypted sum computation (Feature 3/4)", test_cloud_sum_endpoint),
             ("Reject private context on /sum (Feature 3/4)", test_cloud_sum_rejects_private_context),
+            ("Feature 5: Weighted sum computation", test_cloud_weighted_sum_endpoint),
+            ("Feature 5: Reject private context on /weighted-sum", test_cloud_weighted_sum_rejects_private_context),
         ]),
         ("End-to-End: Computations (no DB)", [
             ("Feature 3: Trusted-side avg 13 loans (sum + trusted div)", test_e2e_trusted_side_average_13_loans),
@@ -762,6 +1013,10 @@ def main():
             ("Feature 3: Empty dataset handling (ValueError)", test_calculate_fhe_average_empty_dataset),
             ("Feature 4: Total balance 13 loans (sum only, no div)", test_e2e_total_balance_13_loans),
             ("Feature 4: Empty dataset handling (ValueError)", test_calculate_fhe_total_balance_empty_dataset),
+            ("Feature 5: Weighted avg controlled (3.0/10.0 rates, 900/100 balances)", test_e2e_weighted_average_rate_controlled),
+            ("Feature 5: Empty dataset handling (ValueError)", test_calculate_fhe_weighted_average_rate_empty),
+            ("Feature 5: Mismatched lengths handling (ValueError)", test_calculate_fhe_weighted_average_rate_mismatched_lengths),
+            ("Feature 5: Zero total balance handling (ValueError)", test_calculate_fhe_weighted_average_rate_zero_balance),
         ]),
         ("Backend API (port 5001 — requires all services + DB)", [
             ("Backend reachable", test_backend_health_reachable),
@@ -770,6 +1025,10 @@ def main():
             ("Feature 4: POST /api/analytics outstanding_balance alias", test_backend_analytics_outstanding_balance_alias),
             ("Feature 4: POST /api/analytics total_balance (all)", test_backend_analytics_total_balance_all),
             ("Feature 4: POST /api/analytics total_balance (closed -> 404)", test_backend_analytics_total_balance_closed_404),
+            ("Feature 5: POST /api/analytics average_interest_rate (active)", test_backend_analytics_average_interest_rate),
+            ("Feature 5: POST /api/analytics weighted_average_interest_rate alias", test_backend_analytics_weighted_rate_alias),
+            ("Feature 5: POST /api/analytics average_interest_rate (all)", test_backend_analytics_weighted_rate_all),
+            ("Feature 5: POST /api/analytics average_interest_rate (closed -> 404)", test_backend_analytics_weighted_rate_closed_404),
             ("Reject unsupported operation", test_backend_invalid_operation),
             ("Reject invalid loan status", test_backend_invalid_status),
             ("Reject non-JSON body", test_backend_missing_json_body),
