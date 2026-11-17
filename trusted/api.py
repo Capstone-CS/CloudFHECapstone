@@ -24,6 +24,7 @@ Communication:
 """
 
 import base64
+import math
 import os
 from getpass import getpass
 
@@ -31,9 +32,20 @@ import psycopg
 import requests
 from flask import Flask, jsonify, request
 
-from trusted.key_manager import get_or_create_auth_token
+from trusted.key_manager import POLY_MODULUS_DEGREE, get_or_create_auth_token
 
 app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# CKKS Multi-Ciphertext Chunking Constants (Feature 9)
+# ---------------------------------------------------------------------------
+
+# Single-ciphertext CKKS slot capacity: N / 2 = 4,096 slots for N = 8,192
+MAX_CKKS_SLOTS = POLY_MODULUS_DEGREE // 2
+
+# Upper bound on ciphertext chunks per analytics request (matches cloud MAX_CHUNKS)
+MAX_CHUNKS = 100
+MAX_PORTFOLIO_RECORDS = MAX_CKKS_SLOTS * MAX_CHUNKS
 
 # ---------------------------------------------------------------------------
 # Service URLs
@@ -291,30 +303,46 @@ def cloud_store_ciphertext(ciphertext_b64: str) -> str:
     return response.json()["data_id"]
 
 
-def cloud_compute_sum(data_id: str, public_context_b64: str) -> str:
+def cloud_delete_ciphertexts(data_ids: list[str]) -> None:
     """
-    Ask the Docker cloud to compute the encrypted sum of stored values.
+    Best-effort cleanup of temporary ciphertexts stored on the Docker cloud.
+
+    Called in finally: blocks after computation completes or fails so temporary
+    ciphertexts do not accumulate indefinitely in cloud memory.
+    """
+    if not data_ids:
+        return
+    try:
+        requests.post(
+            f"{CLOUD_URL}/api/encrypted-data/cleanup",
+            json={"data_ids": data_ids},
+            timeout=30,
+        )
+    except requests.RequestException:
+        app.logger.warning("Best-effort cloud ciphertext cleanup failed for %d IDs", len(data_ids))
+
+
+def cloud_compute_sum(
+    data_id: str,
+    public_context_b64: str,
+    cleanup: bool = False,
+) -> str:
+    """
+    Ask the Docker cloud to compute the encrypted sum of a single stored ciphertext.
 
     The cloud performs encrypted summation only: encrypted_vector.sum()
     No loan count or division occurs on the cloud.
-
-    Args:
-        data_id: UUID of the stored ciphertext.
-        public_context_b64: Base64-encoded public CKKS context.
-
-    Returns:
-        Base64-encoded ciphertext of the encrypted sum.
-
-    Raises:
-        requests.RequestException: If the cloud is unreachable.
-        ValueError: If the cloud returns an error response.
     """
+    payload = {
+        "data_id": data_id,
+        "public_context": public_context_b64,
+    }
+    if cleanup:
+        payload["cleanup"] = True
+
     response = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
-        json={
-            "data_id": data_id,
-            "public_context": public_context_b64,
-        },
+        json=payload,
         timeout=120,
     )
     response.raise_for_status()
@@ -326,42 +354,104 @@ def cloud_compute_sum(data_id: str, public_context_b64: str) -> str:
     return result["ciphertext"]  # base64 string
 
 
+def cloud_compute_sum_chunks(
+    data_ids: list[str],
+    public_context_b64: str,
+    cleanup: bool = False,
+) -> str:
+    """
+    Ask the Docker cloud to homomorphically aggregate and sum multiple
+    equal-length ciphertext chunks, returning a single aggregate ciphertext.
+    """
+    if not data_ids:
+        raise ValueError("data_ids must be a non-empty list")
+
+    if len(data_ids) == 1:
+        return cloud_compute_sum(data_ids[0], public_context_b64, cleanup=cleanup)
+
+    payload = {
+        "data_ids": data_ids,
+        "public_context": public_context_b64,
+    }
+    if cleanup:
+        payload["cleanup"] = True
+
+    response = requests.post(
+        f"{CLOUD_URL}/api/compute/sum",
+        json=payload,
+        timeout=180,
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if "error" in result:
+        raise ValueError(f"Cloud computation error: {result['error']}")
+
+    return result["ciphertext"]
+
+
 def cloud_compute_weighted_sum(
     rates_id: str,
     balances_id: str,
     public_context_b64: str,
+    cleanup: bool = False,
 ) -> tuple[str, str]:
     """
-    Ask the Docker cloud to compute the encrypted weighted sum for interest rate.
-
-    The cloud performs:
-        enc_products   = enc_rates * enc_balances   (ciphertext x ciphertext)
-        enc_numerator  = enc_products.sum()          SUM(rate * balance)
-        enc_denominator = enc_balances.sum()         SUM(balance)
-
-    Both are returned as base64-encoded ciphertexts. No plaintext values,
-    no loan count, and no secret key leave the trusted environment.
-
-    Args:
-        rates_id:           UUID of the stored encrypted interest rates ciphertext.
-        balances_id:        UUID of the stored encrypted loan balances ciphertext.
-        public_context_b64: Base64-encoded public CKKS context (with relin + galois keys).
-
-    Returns:
-        A 2-tuple (numerator_ciphertext_b64, denominator_ciphertext_b64).
-
-    Raises:
-        requests.RequestException: If the cloud is unreachable.
-        ValueError: If the cloud returns an error response.
+    Ask the Docker cloud to compute the encrypted weighted sum for a single
+    (rates, balances) ciphertext pair.
     """
+    payload = {
+        "rates_id": rates_id,
+        "balances_id": balances_id,
+        "public_context": public_context_b64,
+    }
+    if cleanup:
+        payload["cleanup"] = True
+
     response = requests.post(
         f"{CLOUD_URL}/api/compute/weighted-sum",
-        json={
-            "rates_id": rates_id,
-            "balances_id": balances_id,
-            "public_context": public_context_b64,
-        },
+        json=payload,
         timeout=180,
+    )
+    response.raise_for_status()
+    result = response.json()
+
+    if "error" in result:
+        raise ValueError(f"Cloud weighted-sum error: {result['error']}")
+
+    return result["numerator_ciphertext"], result["denominator_ciphertext"]
+
+
+def cloud_compute_weighted_sum_chunks(
+    rates_ids: list[str],
+    balances_ids: list[str],
+    public_context_b64: str,
+    cleanup: bool = False,
+) -> tuple[str, str]:
+    """
+    Ask the Docker cloud to compute encrypted element-wise products and
+    accumulate numerator and denominator across multiple aligned ciphertext chunks.
+    """
+    if not rates_ids or len(rates_ids) != len(balances_ids):
+        raise ValueError("rates_ids and balances_ids must be non-empty lists of equal length")
+
+    if len(rates_ids) == 1:
+        return cloud_compute_weighted_sum(
+            rates_ids[0], balances_ids[0], public_context_b64, cleanup=cleanup
+        )
+
+    payload = {
+        "rates_ids": rates_ids,
+        "balances_ids": balances_ids,
+        "public_context": public_context_b64,
+    }
+    if cleanup:
+        payload["cleanup"] = True
+
+    response = requests.post(
+        f"{CLOUD_URL}/api/compute/weighted-sum",
+        json=payload,
+        timeout=240,
     )
     response.raise_for_status()
     result = response.json()
@@ -401,109 +491,161 @@ def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> 
 
 
 # ---------------------------------------------------------------------------
+# Multi-Ciphertext Chunking & Input Validation (Feature 9)
+# ---------------------------------------------------------------------------
+
+def _validate_numeric_vector(values: list[float], name: str = "values") -> list[float]:
+    """
+    Validate that values is a non-empty list of finite numbers within the
+    supported portfolio record bound.
+    """
+    if not isinstance(values, list) or len(values) == 0:
+        raise ValueError(f"{name} must be a non-empty list")
+
+    if len(values) > MAX_PORTFOLIO_RECORDS:
+        raise ValueError(
+            f"{name} exceeds maximum supported portfolio size of "
+            f"{MAX_PORTFOLIO_RECORDS} records (got {len(values)})"
+        )
+
+    cleaned: list[float] = []
+    for idx, v in enumerate(values):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"{name}[{idx}] must be a numeric value")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name}[{idx}] must be a finite number")
+        cleaned.append(fv)
+
+    return cleaned
+
+
+def chunk_values(
+    values: list[float],
+    chunk_size: int = MAX_CKKS_SLOTS,
+) -> list[list[float]]:
+    """
+    Partition a validated numeric list into CKKS-compatible chunks of at most
+    `chunk_size` elements (default: 4,096).
+
+    - Single-chunk inputs (len(values) <= chunk_size): returned as [values]
+      WITHOUT padding, preserving identical single-ciphertext behavior.
+    - Multi-chunk inputs (len(values) > chunk_size): split into chunks of length
+      `chunk_size`, with the final partial chunk right-padded with 0.0 so all
+      chunks have identical vector length for homomorphic element-wise addition
+      (and preventing TenSEAL's silent size-1 broadcasting behavior).
+    """
+    if type(chunk_size) is not int or not (1 <= chunk_size <= MAX_CKKS_SLOTS):
+        raise ValueError(f"chunk_size must be an integer between 1 and {MAX_CKKS_SLOTS}")
+
+    cleaned = _validate_numeric_vector(values)
+
+    if len(cleaned) <= chunk_size:
+        return [cleaned]
+
+    chunks: list[list[float]] = []
+    for start in range(0, len(cleaned), chunk_size):
+        chunk = cleaned[start : start + chunk_size]
+        if len(chunk) < chunk_size:
+            chunk = chunk + [0.0] * (chunk_size - len(chunk))
+        chunks.append(chunk)
+
+    return chunks
+
+
+def chunk_paired_values(
+    rates: list[float],
+    balances: list[float],
+    chunk_size: int = MAX_CKKS_SLOTS,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """
+    Partition aligned (rates, balances) vectors into lockstep chunks with
+    identical zero-padding on any trailing partial chunk so rate[i] * balance[i]
+    stays aligned and padded slots contribute 0.0 * 0.0 = 0.0.
+    """
+    if len(rates) != len(balances):
+        raise ValueError(
+            f"rates and balances must have the same length "
+            f"(got {len(rates)} rates and {len(balances)} balances)"
+        )
+    rate_chunks = chunk_values(rates, chunk_size=chunk_size)
+    balance_chunks = chunk_values(balances, chunk_size=chunk_size)
+    return rate_chunks, balance_chunks
+
+
+# ---------------------------------------------------------------------------
 # Analytics pipeline
 # ---------------------------------------------------------------------------
 
 def calculate_fhe_average(loan_amounts: list[float]) -> float:
     """
-    Calculate the average loan amount using FHE with trusted-side averaging.
-
-    Workflow (Feature 3):
-      1. Retain the loan count in the trusted environment
-      2. Encrypt loan amounts via the FHE service (port 5002)
-      3. Upload ciphertext to the Docker cloud (port 5000)
-      4. Fetch the public context from the FHE service (no secret key)
-      5. Request encrypted summation from the cloud (no count sent to cloud)
-      6. Decrypt the encrypted sum via the FHE service
-      7. Divide the decrypted sum by the plaintext loan count in the trusted backend
-      8. Return the final average as a float
-
-    The secret key remains isolated within the FHE Processing Service.
-    The cloud performs ONLY encrypted summation and never receives the
-    loan count or secret key.
-
-    Args:
-        loan_amounts: Non-empty list of plaintext loan amounts.
-
-    Returns:
-        The average loan amount as a float (trusted-side division).
-
-    Raises:
-        ValueError: If loan_amounts is empty or computation fails.
-        requests.RequestException: On communication failure with services.
+    Calculate the average loan amount using FHE with trusted-side averaging
+    and automatic multi-ciphertext chunking for > 4,096 records (Feature 9).
     """
-    count = len(loan_amounts)
-    if count == 0:
+    if not isinstance(loan_amounts, list) or len(loan_amounts) == 0:
         raise ValueError("Cannot calculate average of an empty loan list")
 
-    # Step 1: Encrypt via FHE service
-    ciphertext_b64 = fhe_encrypt(loan_amounts)
+    count = len(loan_amounts)
+    chunks = chunk_values(loan_amounts)
 
-    # Step 2: Upload ciphertext to cloud
-    data_id = cloud_store_ciphertext(ciphertext_b64)
+    uploaded_ids: list[str] = []
+    try:
+        # Step 1 & 2: Encrypt each chunk via FHE service and upload to cloud
+        for chunk in chunks:
+            ciphertext_b64 = fhe_encrypt(chunk)
+            uploaded_ids.append(cloud_store_ciphertext(ciphertext_b64))
 
-    # Step 3: Get public context from FHE service (no secret key)
-    public_context_b64 = fhe_public_context()
+        # Step 3: Get public context from FHE service (no secret key)
+        public_context_b64 = fhe_public_context()
 
-    # Step 4: Ask cloud to compute encrypted SUM ONLY (count is NOT sent to cloud)
-    sum_ciphertext_b64 = cloud_compute_sum(
-        data_id=data_id,
-        public_context_b64=public_context_b64,
-    )
+        # Step 4: Ask cloud to aggregate and sum encrypted chunks (no count sent)
+        sum_ciphertext_b64 = cloud_compute_sum_chunks(
+            data_ids=uploaded_ids,
+            public_context_b64=public_context_b64,
+            cleanup=True,
+        )
+    finally:
+        # Guarantee cleanup of any uploaded chunks even on partial/compute failure
+        cloud_delete_ciphertexts(uploaded_ids)
 
-    # Step 5: Decrypt encrypted sum via FHE service
+    # Step 5: Decrypt single aggregate sum via FHE service
     decrypted_values = fhe_decrypt(sum_ciphertext_b64)
     decrypted_sum = decrypted_values[0]
 
-    # Step 6: Trusted-side division by plaintext loan count
+    # Step 6: Trusted-side division by TRUE unpadded loan count
     return float(decrypted_sum / count)
 
 
 def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
     """
-    Calculate the total outstanding loan balance using FHE encrypted summation.
-
-    Workflow:
-      1. Encrypt loan balances via the FHE service (port 5002)
-      2. Upload ciphertext to the Docker cloud (port 5000)
-      3. Fetch the public context from the FHE service (no secret key)
-      4. Request encrypted summation from the cloud
-      5. Decrypt the encrypted sum via the FHE service
-      6. Return the decrypted total sum as a float (no division)
-
-    The secret key remains isolated within the FHE Processing Service.
-    The cloud performs ONLY encrypted summation and never receives the
-    secret key or decrypted balances.
-
-    Args:
-        loan_balances: Non-empty list of plaintext loan balances.
-
-    Returns:
-        The total outstanding loan balance as a float.
-
-    Raises:
-        ValueError: If loan_balances is empty or computation fails.
-        requests.RequestException: On communication failure with services.
+    Calculate the total outstanding loan balance using FHE encrypted summation
+    with automatic multi-ciphertext chunking for > 4,096 records (Feature 9).
     """
-    if len(loan_balances) == 0:
+    if not isinstance(loan_balances, list) or len(loan_balances) == 0:
         raise ValueError("Cannot calculate total balance of an empty loan list")
 
-    # Step 1: Encrypt via FHE service
-    ciphertext_b64 = fhe_encrypt(loan_balances)
+    chunks = chunk_values(loan_balances)
 
-    # Step 2: Upload ciphertext to cloud
-    data_id = cloud_store_ciphertext(ciphertext_b64)
+    uploaded_ids: list[str] = []
+    try:
+        # Step 1 & 2: Encrypt each chunk via FHE service and upload to cloud
+        for chunk in chunks:
+            ciphertext_b64 = fhe_encrypt(chunk)
+            uploaded_ids.append(cloud_store_ciphertext(ciphertext_b64))
 
-    # Step 3: Get public context from FHE service (no secret key)
-    public_context_b64 = fhe_public_context()
+        # Step 3: Get public context from FHE service (no secret key)
+        public_context_b64 = fhe_public_context()
 
-    # Step 4: Ask cloud to compute encrypted SUM ONLY
-    sum_ciphertext_b64 = cloud_compute_sum(
-        data_id=data_id,
-        public_context_b64=public_context_b64,
-    )
+        # Step 4: Ask cloud to aggregate and sum encrypted chunks
+        sum_ciphertext_b64 = cloud_compute_sum_chunks(
+            data_ids=uploaded_ids,
+            public_context_b64=public_context_b64,
+            cleanup=True,
+        )
+    finally:
+        cloud_delete_ciphertexts(uploaded_ids)
 
-    # Step 5: Decrypt encrypted sum via FHE service
+    # Step 5: Decrypt single aggregate sum via FHE service
     decrypted_values = fhe_decrypt(sum_ciphertext_b64)
     decrypted_sum = decrypted_values[0]
 
@@ -515,48 +657,21 @@ def calculate_fhe_weighted_average_rate(
     balances: list[float],
 ) -> float:
     """
-    Calculate the balance-weighted average interest rate using FHE.
+    Calculate the balance-weighted average interest rate using FHE with
+    lockstep multi-ciphertext chunking for > 4,096 records (Feature 9).
 
     Formula: SUM(rate × balance) / SUM(balance)
-
-    Workflow (Feature 5):
-      1. Verify non-empty inputs and matching lengths in the trusted environment
-      2. Encrypt interest rates via the FHE service (port 5002)
-      3. Encrypt loan balances via the FHE service (port 5002)
-      4. Upload both ciphertexts to the Docker cloud (port 5000)
-      5. Fetch the public context from the FHE service (no secret key)
-         The context includes relinearization keys (required for ctxt × ctxt)
-         and Galois keys (required for .sum() rotations)
-      6. Ask the cloud to perform:
-           a. element-wise encrypted multiplication (rates × balances)
-           b. encrypted sum of the products (numerator)
-           c. encrypted sum of the balances (denominator)
-         The cloud receives neither plaintext values nor the secret key.
-      7. Decrypt both results (numerator, denominator) via the FHE service
-      8. Divide decrypted numerator by decrypted denominator in the trusted backend
-
-    The result is in percentage points (matching the stored representation of
-    interest_rate in the database, e.g., 5.25 means 5.25%).
-
-    Args:
-        rates:    Non-empty list of plaintext interest rates (percentage points).
-        balances: Non-empty list of plaintext loan balances (USD), same length as rates.
-
-    Returns:
-        Balance-weighted average interest rate as a float (percentage points).
-
-    Raises:
-        ValueError: If inputs are empty, lengths mismatch, or balance sum is zero.
-        requests.RequestException: On communication failure with services.
     """
-    if len(rates) == 0:
+    if not isinstance(rates, list) or len(rates) == 0:
         raise ValueError("Cannot calculate weighted average of an empty loan list")
 
-    if len(rates) != len(balances):
+    if not isinstance(balances, list) or len(rates) != len(balances):
         raise ValueError(
             f"rates and balances must have the same length "
-            f"(got {len(rates)} rates and {len(balances)} balances)"
+            f"(got {len(rates)} rates and {len(balances) if isinstance(balances, list) else 0} balances)"
         )
+
+    rate_chunks, balance_chunks = chunk_paired_values(rates, balances)
 
     if sum(balances) == 0 or all(b == 0 for b in balances):
         raise ValueError(
@@ -564,29 +679,32 @@ def calculate_fhe_weighted_average_rate(
             "weighted average interest rate is undefined"
         )
 
-    # Step 1: Encrypt both vectors via FHE service
-    rates_ciphertext_b64 = fhe_encrypt(rates)
-    balances_ciphertext_b64 = fhe_encrypt(balances)
+    rates_ids: list[str] = []
+    balances_ids: list[str] = []
+    try:
+        # Step 1 & 2: Encrypt and upload paired rate & balance chunks
+        for r_chunk, b_chunk in zip(rate_chunks, balance_chunks):
+            rates_ids.append(cloud_store_ciphertext(fhe_encrypt(r_chunk)))
+            balances_ids.append(cloud_store_ciphertext(fhe_encrypt(b_chunk)))
 
-    # Step 2: Upload both ciphertexts to cloud (separately)
-    rates_id = cloud_store_ciphertext(rates_ciphertext_b64)
-    balances_id = cloud_store_ciphertext(balances_ciphertext_b64)
+        # Step 3: Fetch public context (includes relin + galois keys, no secret key)
+        public_context_b64 = fhe_public_context()
 
-    # Step 3: Fetch public context (includes relin keys for multiplication)
-    public_context_b64 = fhe_public_context()
+        # Step 4: Cloud computes enc(SUM(rate×balance)) and enc(SUM(balance)) across all chunks
+        numerator_b64, denominator_b64 = cloud_compute_weighted_sum_chunks(
+            rates_ids=rates_ids,
+            balances_ids=balances_ids,
+            public_context_b64=public_context_b64,
+            cleanup=True,
+        )
+    finally:
+        cloud_delete_ciphertexts(rates_ids + balances_ids)
 
-    # Step 4: Cloud computes enc(SUM(rate×balance)) and enc(SUM(balance))
-    numerator_b64, denominator_b64 = cloud_compute_weighted_sum(
-        rates_id=rates_id,
-        balances_id=balances_id,
-        public_context_b64=public_context_b64,
-    )
-
-    # Step 5: Decrypt both results in the trusted environment
+    # Step 5: Decrypt both aggregate results in the trusted environment
     numerator_values = fhe_decrypt(numerator_b64)
     denominator_values = fhe_decrypt(denominator_b64)
 
-    decrypted_numerator = numerator_values[0]    # SUM(rate × balance)
+    decrypted_numerator = numerator_values[0]      # SUM(rate × balance)
     decrypted_denominator = denominator_values[0]  # SUM(balance)
 
     # Step 6: Trusted-side division
