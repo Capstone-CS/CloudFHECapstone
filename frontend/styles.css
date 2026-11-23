@@ -1,0 +1,33 @@
+body {
+    background-color: black;
+    color: #f8fafc;
+}
+
+header {
+    background-color: #2563eb;
+    border-bottom: 1px solid #334155;
+}
+
+h2 {
+    color: #f8fafc;
+}
+
+.table {
+    border-color: #334155;
+}
+
+.btn-primary {
+    background-color: #2563eb;
+    border-color: #2563eb;
+}
+
+.btn-primary:hover {
+    background-color: #1d4ed8;
+    border-color: #1d4ed8;
+}
+
+.calculation-results {
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: #60a5fa;
+}

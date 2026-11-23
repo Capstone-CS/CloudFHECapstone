@@ -146,7 +146,7 @@ def set_restrictive_permissions(filepath: str) -> None:
                         filepath,
                         "/inheritance:r",
                         "/grant:r",
-                        f"{username}:(R,W)",
+                        f"{username}:(F)",
                     ],
                     capture_output=True,
                     text=True,

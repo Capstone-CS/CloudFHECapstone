@@ -1,0 +1,71 @@
+
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>FHE Loan Calculator</title>
+
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="styles.css">
+
+    <script src="app.js" defer></script>
+</head>
+<body>
+    <header class="p-3 mb-4">
+        <h1 class="h3 mb-0">FHE Loan Calculator</h1>
+    </header>
+
+    <main class="container">
+
+        <!-- Show all loans -->
+        <div class="loan-container mb-5" id="loan-container">
+            <h2 class="mb-3">All Loans</h2>
+
+            <div class="table-responsive">
+                <table class="table table-dark table-striped">
+                    <thead>
+                        <tr>
+                            <th>Loan ID</th>
+                            <th>Loan Type</th>
+                            <th>Loan Amount</th>
+                            <th>Interest Rate</th>
+                            <th>Loan Balance</th>
+                            <th>Start Date</th>
+                            <th>End Date</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+
+                    <tbody id="loan-table"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Calculation section -->
+        <div class="calculation-container mb-5" id="calculation-container">
+            <h2 class="mb-3">Choose a Calculation</h2>
+
+            <div class="d-flex flex-wrap gap-2">
+                <button class="btn btn-primary" id="average-amount-btn">
+                    Average Amount
+                </button>
+
+                <button class="btn btn-primary" id="total-balance-btn">
+                    Total Balance
+                </button>
+
+                <button class="btn btn-primary" id="average-interest-btn">
+                    Average Interest Rate
+                </button>
+            </div>
+
+            <div class="calculation-results mt-3" id="calculation-results">
+                <!-- JS appends results here -->
+            </div>
+        </div>
+
+    </main>
+</body>
+</html>

@@ -34,7 +34,16 @@ from flask import Flask, jsonify, request
 
 from trusted.key_manager import POLY_MODULUS_DEGREE, get_or_create_auth_token
 
+from flask_cors import CORS
+
 app = Flask(__name__)
+
+# Allow frontend requests from port 5500
+CORS(app, origins=[
+    "http://127.0.0.1:5500",
+    "http://localhost:5500"
+])
+# to run different origins
 
 # ---------------------------------------------------------------------------
 # CKKS Multi-Ciphertext Chunking Constants (Feature 9)
@@ -886,5 +895,38 @@ def get_analytics():
             "error": "FHE computation failed"
         }), 500
 
+# sends each loan to the frontend so the user can see the loans before doing the calculations 
+@app.route("/api/getloans", methods=["GET"])
+def get_loans():
+    try:
+        with connect_db() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT
+                        loan_id,
+                        loan_type,
+                        loan_amount,
+                        interest_rate,
+                        loan_balance,
+                        start_date,
+                        end_date,
+                        status
+                    FROM public.loan
+                    WHERE loan_amount IS NOT NULL
+                    ORDER BY loan_id;
+                """)
+
+                rows = cursor.fetchall()
+
+        return jsonify({
+            "success": True,
+            "loans": rows
+        })
+
+    except Exception as error:
+        print("ACTUAL ERROR:", repr(error), flush=True)
+        app.logger.exception("Error retrieving loans")
+        return jsonify({"error": "Failed to retrieve loans"}), 500
+
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5001)
+    app.run(host="127.0.0.1", port=5001, debug=True)
