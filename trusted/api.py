@@ -30,11 +30,14 @@ from getpass import getpass
 
 import psycopg
 import requests
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 
 from trusted.key_manager import POLY_MODULUS_DEGREE, get_or_create_auth_token
 
-app = Flask(__name__)
+# Frontend is served directly from this trusted backend (same-origin).
+# No CORS middleware is needed.
+_FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
+app = Flask(__name__, static_folder=_FRONTEND_DIR, static_url_path="")
 
 # ---------------------------------------------------------------------------
 # CKKS Multi-Ciphertext Chunking Constants (Feature 9)
@@ -885,6 +888,59 @@ def get_analytics():
         return jsonify({
             "error": "FHE computation failed"
         }), 500
+
+# sends each loan to the frontend so the user can see the loans before doing the calculations
+@app.route("/api/getloans", methods=["GET"])
+def get_loans():
+    try:
+        with connect_db() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("""
+                    SELECT
+                        loan_id,
+                        loan_type,
+                        loan_amount,
+                        interest_rate,
+                        loan_balance,
+                        start_date,
+                        end_date,
+                        status
+                    FROM public.loan
+                    WHERE loan_amount IS NOT NULL
+                    ORDER BY loan_id;
+                """)
+
+                rows = cursor.fetchall()
+
+        loans = [
+            {
+                "loan_id":       row[0],
+                "loan_type":     row[1],
+                "loan_amount":   float(row[2]) if row[2] is not None else None,
+                "interest_rate": float(row[3]) if row[3] is not None else None,
+                "loan_balance":  float(row[4]) if row[4] is not None else None,
+                "start_date":    row[5].isoformat() if row[5] is not None else None,
+                "end_date":      row[6].isoformat() if row[6] is not None else None,
+                "status":        row[7],
+            }
+            for row in rows
+        ]
+
+        return jsonify({
+            "success": True,
+            "loans": loans,
+        })
+
+    except psycopg.Error:
+        app.logger.exception("Error retrieving loans")
+        return jsonify({"error": "Failed to retrieve loans"}), 500
+
+
+@app.route("/")
+def serve_index():
+    """Serve the frontend dashboard from the trusted backend (same-origin)."""
+    return send_from_directory(app.static_folder, "index.html")
+
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5001)
