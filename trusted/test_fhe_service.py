@@ -30,6 +30,7 @@ failure clearly rather than raising an unhandled exception.
 
 import base64
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -43,6 +44,7 @@ from trusted.key_manager import (
     DEFAULT_KEY_DIR,
     KEY_FILE_NAME,
     PUBLIC_CTX_FILE_NAME,
+    TOKEN_FILE_NAME,
     dpapi_protect,
     dpapi_unprotect,
     get_or_create_auth_token,
@@ -1244,6 +1246,148 @@ def test_fhe_dpapi_protection_at_rest():
         return PASS, f"Key file ({len(encrypted_bytes)} bytes) is encrypted at rest with DPAPI"
 
 
+def test_fhe_fresh_nonexistent_directory_init():
+    """
+    Verify first-time key, public-context, and auth-token initialization in a
+    completely empty, non-existent nested directory under normal user permissions.
+    """
+    prev_env_token = os.environ.pop("FHE_SERVICE_AUTH_TOKEN", None)
+    try:
+        with tempfile.TemporaryDirectory() as tmp_parent:
+            fresh_dir = os.path.join(tmp_parent, "nested", ".fhe_keys")
+            ctx, pub_bytes = load_or_create_ckks_context(fresh_dir)
+            token = get_or_create_auth_token(fresh_dir)
+
+            key_file = os.path.join(fresh_dir, KEY_FILE_NAME)
+            pub_file = os.path.join(fresh_dir, PUBLIC_CTX_FILE_NAME)
+            tok_file = os.path.join(fresh_dir, TOKEN_FILE_NAME)
+
+            for path in (key_file, pub_file, tok_file):
+                if not os.path.exists(path) or os.path.getsize(path) == 0:
+                    return FAIL, f"Missing or empty initialized file: {path}"
+                if os.path.exists(path + ".tmp"):
+                    return FAIL, f"Leftover temporary file exists: {path}.tmp"
+
+            if not ctx.is_private():
+                return FAIL, "Initialized private context missing secret key"
+            if ts.context_from(pub_bytes).is_private():
+                return FAIL, "Exported public context unexpectedly contains secret key"
+            if len(token) != 64 or get_or_create_auth_token(fresh_dir) != token:
+                return FAIL, "Auth token generation or persistence mismatch"
+
+            # Verify encryption/decryption round-trip works
+            vals = [12345.67, 890.12]
+            dec = ts.ckks_vector_from(ctx, ts.ckks_vector(ctx, vals).serialize()).decrypt()
+            if any(abs(a - b) > 0.01 for a, b in zip(vals, dec)):
+                return FAIL, f"Round-trip mismatch: {dec}"
+
+            # On Windows, confirm restrictive ACLs grant (R,W,D) to current user and exclude broad groups
+            if sys.platform == "win32":
+                username = os.environ.get("USERNAME", "")
+                for target in (fresh_dir, key_file, tok_file):
+                    acl_out = subprocess.run(
+                        ["icacls", target], capture_output=True, text=True, check=False
+                    ).stdout
+                    lower_acl = acl_out.lower()
+                    if username.lower() not in lower_acl or "(r,w,d)" not in lower_acl:
+                        return FAIL, f"Unexpected ACL on {target}: {acl_out.strip()}"
+                    if f"{username.lower()}:(f)" in lower_acl:
+                        return FAIL, f"Overly broad Full Control ACL on {target}: {acl_out.strip()}"
+                    for broad in ("everyone:", "users:", "authenticated users:"):
+                        if broad in lower_acl:
+                            return FAIL, f"Broad principal '{broad}' present on {target}: {acl_out.strip()}"
+
+        return PASS, "First-time initialization in non-existent directory succeeded with (R,W,D) ACLs and clean cleanup"
+    finally:
+        if prev_env_token is not None:
+            os.environ["FHE_SERVICE_AUTH_TOKEN"] = prev_env_token
+
+
+def test_fhe_interrupted_tmp_recovery():
+    """
+    Verify recovery when a previous interrupted initialization left locked-down
+    .tmp files (including old (R,W) ACLs) without permanent key/token files.
+    """
+    prev_env_token = os.environ.pop("FHE_SERVICE_AUTH_TOKEN", None)
+    try:
+        with tempfile.TemporaryDirectory() as tmp_parent:
+            key_dir = os.path.join(tmp_parent, ".fhe_keys")
+            os.makedirs(key_dir, exist_ok=True)
+            username = os.environ.get("USERNAME", "")
+
+            # Match real initialization order: ensure_key_directory locked key_dir before creating .tmp files
+            if sys.platform == "win32" and username:
+                subprocess.run(
+                    ["icacls", key_dir, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+                    capture_output=True, text=True, check=False,
+                )
+
+            key_tmp = os.path.join(key_dir, KEY_FILE_NAME + ".tmp")
+            pub_tmp = os.path.join(key_dir, PUBLIC_CTX_FILE_NAME + ".tmp")
+            tok_tmp = os.path.join(key_dir, TOKEN_FILE_NAME + ".tmp")
+
+            with open(key_tmp, "wb") as f:
+                f.write(b"stale_interrupted_key")
+            with open(pub_tmp, "wb") as f:
+                f.write(b"stale_interrupted_pub")
+            with open(tok_tmp, "w", encoding="utf-8") as f:
+                f.write("stale_interrupted_token")
+
+            if sys.platform == "win32" and username:
+                for locked in (key_tmp, tok_tmp):
+                    subprocess.run(
+                        ["icacls", locked, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+                        capture_output=True, text=True, check=False,
+                    )
+
+            ctx, _ = load_or_create_ckks_context(key_dir)
+            tok = get_or_create_auth_token(key_dir)
+
+            if not ctx.is_private() or len(tok) != 64:
+                return FAIL, "Recovered context or token invalid"
+            for leftover in (key_tmp, pub_tmp, tok_tmp):
+                if os.path.exists(leftover):
+                    return FAIL, f"Leftover tmp file after recovery: {leftover}"
+
+        return PASS, "Recovered cleanly from interrupted .tmp files with legacy (R,W) ACLs"
+    finally:
+        if prev_env_token is not None:
+            os.environ["FHE_SERVICE_AUTH_TOKEN"] = prev_env_token
+
+
+def test_fhe_existing_key_preserved_despite_tmp():
+    """
+    Verify existing valid permanent keys are preserved and can decrypt prior
+    ciphertexts even if a stray .tmp file is present in the key directory.
+    """
+    with tempfile.TemporaryDirectory() as tmp_parent:
+        key_dir = os.path.join(tmp_parent, ".fhe_keys")
+        ctx1, _ = load_or_create_ckks_context(key_dir)
+        key_file = os.path.join(key_dir, KEY_FILE_NAME)
+        with open(key_file, "rb") as f:
+            original_blob = f.read()
+
+        vals = [31415.92, 2718.28]
+        ct_bytes = ts.ckks_vector(ctx1, vals).serialize()
+
+        # Simulate a stray .tmp left next to an already-valid permanent key
+        with open(key_file + ".tmp", "wb") as f:
+            f.write(b"stray_tmp_should_not_overwrite")
+
+        ctx2, _ = load_or_create_ckks_context(key_dir)
+        with open(key_file, "rb") as f:
+            reloaded_blob = f.read()
+
+        if reloaded_blob != original_blob:
+            return FAIL, "Existing valid key file was unexpectedly modified"
+
+        dec = ts.ckks_vector_from(ctx2, ct_bytes).decrypt()
+        if any(abs(a - b) > 0.01 for a, b in zip(vals, dec)):
+            return FAIL, f"Pre-existing ciphertext decryption mismatch: {dec}"
+
+        return PASS, "Existing valid key preserved verbatim and decrypted prior ciphertext"
+
+
 # ---------------------------------------------------------------------------
 # Test runner
 # ---------------------------------------------------------------------------
@@ -1276,6 +1420,9 @@ def main():
             ("Fail-safe: Corrupted key raises RuntimeError (no overwrite)", test_fhe_corrupted_key_fails_safely),
             ("Fail-safe: 0-byte key raises RuntimeError (no overwrite)", test_fhe_empty_key_fails_safely),
             ("Data protection at rest via Windows DPAPI", test_fhe_dpapi_protection_at_rest),
+            ("First-time init in empty non-existent key dir", test_fhe_fresh_nonexistent_directory_init),
+            ("Recovery from interrupted .tmp key/token init", test_fhe_interrupted_tmp_recovery),
+            ("Existing valid key preserved despite stray .tmp", test_fhe_existing_key_preserved_despite_tmp),
         ]),
         ("Docker Cloud API (port 5000)", [
             ("Health check", test_cloud_health),
