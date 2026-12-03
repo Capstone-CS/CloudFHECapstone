@@ -1,16 +1,8 @@
 """
-Test and accuracy verification for Feature 4: Total Outstanding Loan Balance.
+Verification script for Total Outstanding Loan Balance accuracy and pipeline execution.
 
-This script verifies:
-  1. Plaintext vs FHE accuracy on the actual PostgreSQL loan dataset.
-  2. The metrics required by Dr. Lei and project specifications:
-     - Number of loans
-     - Exact plaintext sum
-     - Unrounded decrypted FHE sum
-     - Absolute error
-     - Relative error
-     - Cent-rounding verification
-  3. FHE encrypted summation pipeline through FHE service (port 5002) and Docker cloud (port 5000).
+Compares SQL plaintext sums against decrypted FHE summation and verifies cent-level
+rounding and Backend API (/api/analytics) output.
 """
 
 import base64
@@ -80,7 +72,6 @@ def main():
     print("  Feature 4 — Total Outstanding Loan Balance Verification")
     print("=" * 60)
 
-    # 1. Retrieve actual balances from PostgreSQL
     balances = get_loan_balances("active")
     if not balances:
         print("No active loans found in database.")
@@ -94,7 +85,6 @@ def main():
     print(f"   Loan count:                {count}")
     print(f"   Exact Plaintext SUM (SQL): ${exact_sum_dec}")
 
-    # 2. Perform FHE computation using FHE context
     context = ts.context(
         ts.SCHEME_TYPE.CKKS,
         poly_modulus_degree=8192,
@@ -103,10 +93,8 @@ def main():
     context.global_scale = 2**45
     context.generate_galois_keys()
 
-    # Encrypt balance vector
     encrypted_balances = ts.ckks_vector(context, balances)
 
-    # Upload to Docker cloud
     upload_resp = requests.post(
         f"{CLOUD_URL}/api/encrypted-data",
         json={"ciphertext": encode_bytes(encrypted_balances.serialize())},
@@ -115,10 +103,9 @@ def main():
     upload_resp.raise_for_status()
     data_id = upload_resp.json()["data_id"]
 
-    # Public context without secret key
+    # Export public context without the secret key
     public_context = context.serialize(save_secret_key=False, save_galois_keys=True)
 
-    # Cloud summation
     sum_resp = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
         json={
@@ -129,12 +116,10 @@ def main():
     )
     sum_resp.raise_for_status()
 
-    # Decrypt encrypted sum on trusted side
     sum_bytes = base64.b64decode(sum_resp.json()["ciphertext"], validate=True)
     decrypted_sum_vector = ts.ckks_vector_from(context, sum_bytes)
     unrounded_fhe_sum = decrypted_sum_vector.decrypt()[0]
 
-    # Metrics
     rounded_fhe_sum = round(unrounded_fhe_sum, 2)
     expected_rounded = round(exact_sum_float, 2)
     abs_error = abs(unrounded_fhe_sum - exact_sum_float)
@@ -149,7 +134,6 @@ def main():
     print(f"   Relative Error:            {rel_error:.12e} ({rel_error * 100:.8f}%)")
     print(f"   Rounds to correct cent:    {'YES' if rounds_to_correct_cent else 'NO'}")
 
-    # 3. Test through Backend API (port 5001) if available
     try:
         backend_resp = requests.post(
             f"{BACKEND_URL}/api/analytics",
@@ -171,7 +155,6 @@ def main():
     except requests.RequestException as err:
         print(f"\n3. Backend API not tested (connection error: {err})")
 
-    # Final verdict
     print("\n" + "=" * 60)
     if rounds_to_correct_cent and abs_error < 0.01:
         print("  PASS: Total Outstanding Balance FHE verification successful!")

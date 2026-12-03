@@ -9,23 +9,15 @@ import uuid
 
 app = Flask(__name__)
 
-# CKKS single-ciphertext slot capacity (poly_modulus_degree // 2 for N=8192)
+# Single-ciphertext CKKS slot limit (N / 2 for N=8192) and per-request DoS bound
 MAX_CKKS_SLOTS = 4096
-
-# Upper bound on chunks per request to prevent unbounded DoS payloads
 MAX_CHUNKS = 100
 
-# Safety-net TTL (seconds) for abandoned ciphertexts whose caller crashed
-# before invoking explicit cleanup
+# Safety-net TTL (seconds) for abandoned ciphertexts if caller crashes before cleanup
 CIPHERTEXT_TTL_SECONDS = 300
 
-# Thread-safe temporary encrypted storage:
-#   data_id -> {
-#       "bytes": bytes,
-#       "created_at": float (monotonic),
-#       "in_use": int,
-#       "delete_after_use": bool,
-#   }
+# Ephemeral encrypted storage protected by _store_lock:
+# data_id -> {"bytes", "created_at", "in_use", "delete_after_use"}
 _store_lock = threading.Lock()
 encrypted_store = {}
 
@@ -55,13 +47,7 @@ def _prune_expired_locked(now=None):
 
 
 def _acquire_ciphertexts(data_ids):
-    """
-    Atomically verify that all data_ids exist and increment their in_use
-    reference counts so concurrent requests cannot delete them mid-computation.
-
-    Returns:
-        (list_of_bytes, None) on success, or (None, missing_id) if any ID is absent.
-    """
+    """Verify all data_ids exist and increment in_use counts to block mid-compute deletion."""
     unique_ids = list(dict.fromkeys(data_ids))
     with _store_lock:
         for did in unique_ids:
@@ -74,10 +60,7 @@ def _acquire_ciphertexts(data_ids):
 
 
 def _release_ciphertexts(data_ids, delete=False):
-    """
-    Decrement in_use counts for acquired data_ids and delete any entry marked
-    for deletion once its in_use count reaches zero.
-    """
+    """Decrement in_use counts and delete idle entries marked delete_after_use."""
     unique_ids = list(dict.fromkeys(data_ids))
     deleted = 0
     with _store_lock:
@@ -96,10 +79,7 @@ def _release_ciphertexts(data_ids, delete=False):
 
 
 def _delete_ciphertexts(data_ids):
-    """
-    Delete stored ciphertexts immediately if idle, or mark them delete_after_use
-    if currently referenced by an active computation.
-    """
+    """Delete idle ciphertexts immediately or defer deletion if currently in use."""
     unique_ids = list(dict.fromkeys(data_ids))
     cleaned = 0
     with _store_lock:
@@ -130,7 +110,6 @@ def health():
     })
 
 
-# Upload encrypted data
 @app.route("/api/encrypted-data", methods=["POST"])
 def store_encrypted_data():
     data = request.get_json(silent=True)
@@ -163,7 +142,6 @@ def store_encrypted_data():
     }), 201
 
 
-# Retrieve encrypted data
 @app.route("/api/encrypted-data/<data_id>", methods=["GET"])
 def get_encrypted_data(data_id):
     with _store_lock:
@@ -181,7 +159,6 @@ def get_encrypted_data(data_id):
     })
 
 
-# Delete a single temporary ciphertext
 @app.route("/api/encrypted-data/<data_id>", methods=["DELETE"])
 def delete_encrypted_data(data_id):
     with _store_lock:
@@ -204,7 +181,6 @@ def delete_encrypted_data(data_id):
     })
 
 
-# Batch cleanup of temporary ciphertexts
 @app.route("/api/encrypted-data/cleanup", methods=["POST"])
 def cleanup_encrypted_data():
     data = request.get_json(silent=True)
@@ -225,7 +201,6 @@ def cleanup_encrypted_data():
     })
 
 
-#  Add two encrypted values
 @app.route("/api/compute/add", methods=["POST"])
 def compute_add():
     data = request.get_json(silent=True)
@@ -237,7 +212,6 @@ def compute_add():
     second_id = data.get("second_id")
     cleanup = bool(data.get("cleanup", False))
 
-    # A context without the secret key
     public_context = data.get("public_context")
 
     if not isinstance(first_id, str) or not isinstance(second_id, str):
@@ -251,17 +225,13 @@ def compute_add():
 
     try:
         context_bytes = decode_base64(public_context)
-
-        # Load the public TenSEAL context
         context = ts.context_from(context_bytes)
 
-        # Reject a context containing a secret key
         if context.is_private():
             return jsonify({
                 "error": "Secret key must not be sent to cloud"
             }), 400
 
-        # Reconstruct encrypted vectors
         encrypted_a = ts.ckks_vector_from(
             context,
             acquired_bytes[0]
@@ -272,10 +242,7 @@ def compute_add():
             acquired_bytes[1]
         )
 
-        # HOMOMORPHIC ADDITION
         encrypted_result = encrypted_a + encrypted_b
-
-        # Return ciphertext, not plaintext
         result_bytes = encrypted_result.serialize()
 
         return jsonify({
@@ -294,7 +261,6 @@ def compute_add():
         _release_ciphertexts([first_id, second_id], delete=cleanup)
 
 
-# Sum all values in one or more encrypted vectors (Homomorphic summation only)
 @app.route("/api/compute/sum", methods=["POST"])
 def compute_sum():
     data = request.get_json(silent=True)
@@ -307,7 +273,7 @@ def compute_sum():
     public_context = data.get("public_context")
     cleanup = bool(data.get("cleanup", False))
 
-    # Support both backward-compatible single data_id and multi-ciphertext data_ids
+    # Support both single data_id and multi-ciphertext data_ids requests
     if data_ids is not None:
         if (
             not isinstance(data_ids, list)
@@ -332,7 +298,6 @@ def compute_sum():
         return jsonify({"error": "Ciphertext not found"}), 404
 
     try:
-        # Load context without the secret key
         context_bytes = decode_base64(public_context)
         context = ts.context_from(context_bytes)
 
@@ -341,13 +306,12 @@ def compute_sum():
                 "error": "Private context not allowed"
             }), 400
 
-        # Reconstruct encrypted vectors for all chunks
         encrypted_chunks = [
             ts.ckks_vector_from(context, ct_bytes)
             for ct_bytes in acquired_bytes
         ]
 
-        # Validate chunk sizes and prevent silent size-1 broadcasting when K > 1
+        # Enforce uniform chunk sizes so TenSEAL does not silently broadcast length-1 vectors
         chunk_sizes = [vec.size() for vec in encrypted_chunks]
         if any(not (1 <= sz <= MAX_CKKS_SLOTS) for sz in chunk_sizes):
             return jsonify({"error": "Invalid ciphertext vector size"}), 400
@@ -357,16 +321,12 @@ def compute_sum():
                 "error": "All ciphertext chunks must have identical padded length for aggregation"
             }), 400
 
-        # HOMOMORPHIC AGGREGATION:
-        # Combine compatible ciphertext vectors element-wise first (level 0 + level 0),
-        # then execute the logarithmic Galois rotation slot-sum tree ONCE.
+        # Accumulate element-wise at level 0 first, then execute Galois slot-sum once
         encrypted_acc = encrypted_chunks[0]
         for vec in encrypted_chunks[1:]:
             encrypted_acc = encrypted_acc + vec
 
         encrypted_sum = encrypted_acc.sum()
-
-        # Serialize encrypted result
         result_bytes = encrypted_sum.serialize()
 
         return jsonify({
@@ -386,7 +346,7 @@ def compute_sum():
         _release_ciphertexts(target_ids, delete=cleanup)
 
 
-# Average Loan amount (legacy single-ciphertext endpoint retained for compatibility)
+# Legacy single-ciphertext average endpoint retained for older test compatibility
 @app.route("/api/compute/average", methods=["POST"])
 def compute_average():
     data = request.get_json(silent=True)
@@ -410,7 +370,6 @@ def compute_average():
         return jsonify({"error": "Ciphertext not found"}), 404
 
     try:
-        # Load context without the secret key
         context_bytes = decode_base64(public_context)
         context = ts.context_from(context_bytes)
 
@@ -419,7 +378,6 @@ def compute_average():
                 "error": "Private context not allowed"
             }), 400
 
-        # Reconstruct encrypted loan amounts
         encrypted_loans = ts.ckks_vector_from(
             context,
             acquired_bytes[0]
@@ -430,11 +388,8 @@ def compute_average():
                 "error": "Loan count does not match data"
             }), 400
 
-        # HOMOMORPHIC COMPUTATION
         encrypted_sum = encrypted_loans.sum()
         encrypted_average = encrypted_sum * (1.0 / count)
-
-        # Serialize encrypted result
         result_bytes = encrypted_average.serialize()
 
         return jsonify({
@@ -453,23 +408,11 @@ def compute_average():
         _release_ciphertexts([data_id], delete=cleanup)
 
 
-# Weighted average interest rate: multiply paired encrypted vectors across one
-# or more chunks, accumulate encrypted products and balances, and return both
-# encrypted totals.
 @app.route("/api/compute/weighted-sum", methods=["POST"])
 def compute_weighted_sum():
     """
-    Compute the numerator and denominator for a balance-weighted average.
-
-    Supports both:
-      - Single-ciphertext mode (backward compatible):
-          {"rates_id": "<id>", "balances_id": "<id>", "public_context": "<b64>"}
-      - Multi-ciphertext chunked mode (Feature 9):
-          {"rates_ids": ["<id>", ...], "balances_ids": ["<id>", ...], "public_context": "<b64>"}
-
-    Performs element-wise ciphertext x ciphertext multiplication per chunk,
-    accumulates level-1 encrypted products and level-0 encrypted balances across
-    chunks, and applies one slot summation per accumulator.
+    Compute encrypted SUM(rate * balance) and SUM(balance) across single-pair
+    (rates_id/balances_id) or multi-chunk (rates_ids/balances_ids) inputs.
     """
     data = request.get_json(silent=True)
 
@@ -523,7 +466,6 @@ def compute_weighted_sum():
     balances_bytes_list = acquired_bytes[num_chunks:]
 
     try:
-        # Load public evaluation context (must include relin + galois keys)
         context_bytes = decode_base64(public_context)
         context = ts.context_from(context_bytes)
 
@@ -532,7 +474,6 @@ def compute_weighted_sum():
                 "error": "Secret key must not be sent to cloud"
             }), 400
 
-        # Reconstruct paired encrypted vectors
         enc_rates_list = [
             ts.ckks_vector_from(context, b) for b in rates_bytes_list
         ]
@@ -540,7 +481,7 @@ def compute_weighted_sum():
             ts.ckks_vector_from(context, b) for b in balances_bytes_list
         ]
 
-        # Validate per-pair alignment and uniform chunk sizes across K > 1 chunks
+        # Enforce aligned pair sizes and uniform chunk sizes across K > 1 chunks
         expected_size = enc_rates_list[0].size()
         if not (1 <= expected_size <= MAX_CKKS_SLOTS):
             return jsonify({"error": "Invalid ciphertext vector size"}), 400
@@ -555,9 +496,7 @@ def compute_weighted_sum():
                     "error": "All ciphertext chunks must have identical padded length for aggregation"
                 }), 400
 
-        # Element-wise ciphertext x ciphertext multiplication per chunk
-        # (level 1, automatically relinearized and rescaled by TenSEAL)
-        # followed by level-matched vector accumulation before single .sum() calls.
+        # Multiply level-0 chunks cleanly, accumulate level-1 products/level-0 balances, then sum once
         prod_acc = enc_rates_list[0] * enc_balances_list[0]
         bal_acc = enc_balances_list[0]
 
@@ -565,10 +504,7 @@ def compute_weighted_sum():
             prod_acc = prod_acc + (enc_rates_list[k] * enc_balances_list[k])
             bal_acc = bal_acc + enc_balances_list[k]
 
-        # Encrypted summation of products (numerator: SUM(rate * balance))
         enc_numerator = prod_acc.sum()
-
-        # Encrypted summation of balances (denominator: SUM(balance))
         enc_denominator = bal_acc.sum()
 
         return jsonify({

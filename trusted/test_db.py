@@ -4,23 +4,18 @@ from getpass import getpass
 
 
 def get_loans_by_status(connection, status):
-    # Validate the selected status
     status = status.strip().lower()
 
     if status not in ("active", "closed", "all"):
         raise ValueError("Invalid loan status")
 
     with connection.cursor() as cursor:
-
-        # Retrieve all loans
         if status == "all":
             cursor.execute("""
                 SELECT loan_amount, loan_balance,
                        interest_rate, status
                 FROM public.loan;
             """)
-
-        # Retrieve loans matching the selected status
         else:
             cursor.execute("""
                 SELECT loan_amount, loan_balance,

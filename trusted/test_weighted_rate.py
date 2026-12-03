@@ -1,17 +1,8 @@
 """
-Test and accuracy verification for Feature 5: Balance-Weighted Average Interest Rate.
+Verification script for Balance-Weighted Average Interest Rate accuracy and pipeline execution.
 
-This script verifies:
-  1. Plaintext vs FHE accuracy on the actual PostgreSQL loan dataset.
-  2. Precision metrics required by Dr. Lei:
-     - Exact plaintext weighted average (SQL)
-     - Unrounded decrypted FHE numerator (SUM(rate * balance))
-     - Unrounded decrypted FHE denominator (SUM(balance))
-     - Unrounded final weighted rate
-     - Absolute and relative error
-     - Whether displayed rate rounds to the correct value at 4 decimal places
-  3. Controlled dataset test: unequal balances produce weighted avg, not simple mean.
-  4. Full pipeline test through Backend API (/api/analytics).
+Checks PostgreSQL plaintext ground truth against decrypted numerator/denominator sums,
+4-decimal-place rounding, controlled unequal-balance datasets, and /api/analytics routes.
 """
 
 import base64
@@ -86,11 +77,7 @@ def get_exact_weighted_avg(status: str = "active"):
 
 
 def run_fhe_weighted_sum(rates, balances):
-    """
-    Run the FHE weighted-sum pipeline directly (bypassing the API).
-    Returns (unrounded_numerator, unrounded_denominator, unrounded_result).
-    """
-    # Encrypt rates
+    """Run the direct FHE weighted-sum pipeline, returning (numerator, denominator, rate)."""
     enc_rates_resp = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": rates},
@@ -100,7 +87,6 @@ def run_fhe_weighted_sum(rates, balances):
     enc_rates_resp.raise_for_status()
     rates_ciphertext_b64 = enc_rates_resp.json()["ciphertext"]
 
-    # Encrypt balances
     enc_bal_resp = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": balances},
@@ -110,7 +96,6 @@ def run_fhe_weighted_sum(rates, balances):
     enc_bal_resp.raise_for_status()
     balances_ciphertext_b64 = enc_bal_resp.json()["ciphertext"]
 
-    # Upload both to cloud
     upload_rates = requests.post(
         f"{CLOUD_URL}/api/encrypted-data",
         json={"ciphertext": rates_ciphertext_b64}, timeout=30,
@@ -125,12 +110,10 @@ def run_fhe_weighted_sum(rates, balances):
     upload_bal.raise_for_status()
     balances_id = upload_bal.json()["data_id"]
 
-    # Get public context
     ctx_resp = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=30)
     ctx_resp.raise_for_status()
     public_context_b64 = ctx_resp.json()["public_context"]
 
-    # Cloud: weighted sum
     ws_resp = requests.post(
         f"{CLOUD_URL}/api/compute/weighted-sum",
         json={
@@ -143,7 +126,6 @@ def run_fhe_weighted_sum(rates, balances):
     ws_resp.raise_for_status()
     ws_data = ws_resp.json()
 
-    # Decrypt numerator (SUM(rate * balance))
     dec_num = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": ws_data["numerator_ciphertext"]},
@@ -153,7 +135,6 @@ def run_fhe_weighted_sum(rates, balances):
     dec_num.raise_for_status()
     numerator = dec_num.json()["values"][0]
 
-    # Decrypt denominator (SUM(balance))
     dec_den = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": ws_data["denominator_ciphertext"]},
@@ -172,9 +153,7 @@ def main():
     print("  Feature 5 — Weighted Average Interest Rate Verification")
     print("=" * 65)
 
-    # -----------------------------------------------------------------------
-    # 1. Database ground truth
-    # -----------------------------------------------------------------------
+    # Database ground truth
     result = get_exact_weighted_avg("active")
     exact_weighted_avg = float(result[0])
     exact_weighted_sum = float(result[1])
@@ -192,9 +171,7 @@ def main():
     print(f"   Difference (wtd vs simple):    {exact_weighted_avg - simple_mean:+.10f}%")
     print(f"   (Weighted ≠ Simple: {'YES — balances are unequal' if abs(exact_weighted_avg - simple_mean) > 1e-9 else 'NO'})")
 
-    # -----------------------------------------------------------------------
-    # 2. Direct FHE pipeline
-    # -----------------------------------------------------------------------
+    # Direct FHE pipeline
     print("\n2. FHE Pipeline (direct):")
     try:
         fhe_numerator, fhe_denominator, fhe_weighted_rate = run_fhe_weighted_sum(rates, balances)
@@ -218,9 +195,7 @@ def main():
         print(f"   FAILED: {e}")
         fhe_weighted_rate = None
 
-    # -----------------------------------------------------------------------
-    # 3. Backend API test
-    # -----------------------------------------------------------------------
+    # Backend API endpoint
     print("\n3. Backend API (POST /api/analytics):")
     try:
         api_resp = requests.post(
@@ -242,9 +217,7 @@ def main():
     except Exception as e:
         print(f"   Not tested (connection error: {e})")
 
-    # -----------------------------------------------------------------------
-    # 4. Alias test
-    # -----------------------------------------------------------------------
+    # Operation alias check
     print("\n4. Alias test (weighted_average_interest_rate):")
     try:
         alias_resp = requests.post(
@@ -259,13 +232,11 @@ def main():
     except Exception as e:
         print(f"   Not tested: {e}")
 
-    # -----------------------------------------------------------------------
-    # 5. Controlled dataset: verify weighted ≠ arithmetic mean
-    # -----------------------------------------------------------------------
+    # Controlled dataset ensuring weighted differs from arithmetic mean
     print("\n5. Controlled Dataset (weighted ≠ arithmetic mean):")
     controlled_rates    = [3.0, 10.0]
     controlled_balances = [900.0, 100.0]
-    # Expected weighted = (3*900 + 10*100) / (900+100) = (2700+1000)/1000 = 3.7
+    # Expected weighted = (3*900 + 10*100) / (900+100) = 3.7%
     expected_controlled = (3.0 * 900.0 + 10.0 * 100.0) / (900.0 + 100.0)
     simple_controlled   = sum(controlled_rates) / len(controlled_rates)
     print(f"   Rates:          {controlled_rates}")
@@ -281,9 +252,7 @@ def main():
     except Exception as e:
         print(f"   FAILED: {e}")
 
-    # -----------------------------------------------------------------------
-    # 6. Features 3 and 4 regression check
-    # -----------------------------------------------------------------------
+    # Regression check on existing analytics operations
     print("\n6. Regression — Feature 3 (average_loan_amount):")
     try:
         r3 = requests.post(
@@ -312,7 +281,6 @@ def main():
     except Exception as e:
         print(f"   Not tested: {e}")
 
-    # Final verdict
     print("\n" + "=" * 65)
     if fhe_weighted_rate is not None and abs(fhe_weighted_rate - exact_weighted_avg) < 0.001:
         print("  PASS: Feature 5 — Weighted Average Interest Rate verified!")

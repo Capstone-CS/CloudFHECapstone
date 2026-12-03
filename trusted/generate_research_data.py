@@ -19,10 +19,9 @@ import sys
 
 import psycopg
 
-# Set precision high enough for exact financial aggregations up to 100k records
+# Preserve 50-digit decimal precision for exact financial aggregations up to 100k records
 getcontext().prec = 50
 
-# Preset dataset sizes specified by Dr. Lei & research requirements
 SUPPORTED_PRESETS = [13, 100, 1000, 4096, 4097, 10000, 100000]
 
 DEFAULT_RESEARCH_DB = "Capstone_Research"
@@ -36,7 +35,7 @@ LOAN_TYPES = [
     ("Mortgage", Decimal("120000.00"), Decimal("650000.00"), Decimal("4.50"), Decimal("7.25")),
 ]
 
-# Standard status distribution: ~80% Active, ~20% Closed
+# ~80% Active / ~20% Closed loan distribution
 ACTIVE_PROBABILITY = 0.80
 
 
@@ -67,16 +66,15 @@ def create_research_database_if_not_exists(
         )
 
     password = get_db_password()
-    # Connect to the default 'postgres' maintenance database to check/create
+    # Connect to the default 'postgres' maintenance database before creating target DB
     with psycopg.connect(
         host=host, port=port, dbname="postgres", user=user, password=password, autocommit=True
     ) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (dbname,))
             if cur.fetchone():
-                return False  # Already exists
+                return False
 
-            # Safe identifier query
             cur.execute(f'CREATE DATABASE "{dbname}";')
             return True
 
@@ -96,7 +94,6 @@ def initialize_research_schema(
         host=host, port=port, dbname=dbname, user=user, password=password
     ) as conn:
         with conn.cursor() as cur:
-            # 1. Customer table (required for foreign key)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS customer (
                     customer_id INT PRIMARY KEY,
@@ -114,7 +111,6 @@ def initialize_research_schema(
                 );
             """)
 
-            # 2. Loan table (matching original schema exactly)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS loan (
                     loan_id INT PRIMARY KEY,
@@ -129,7 +125,6 @@ def initialize_research_schema(
                 );
             """)
 
-            # Create indexing on status for efficient research queries
             cur.execute("CREATE INDEX IF NOT EXISTS idx_loan_status ON loan(status);")
         conn.commit()
 
@@ -197,37 +192,30 @@ def generate_loan_dataset(
         loan_id = 100000 + i
         customer_id = rng.randint(1, customer_pool_size)
 
-        # Select loan type
         l_type, min_amt, max_amt, min_rate, max_rate = rng.choice(LOAN_TYPES)
 
-        # Generate original loan amount with random cents
         raw_amt = rng.uniform(float(min_amt), float(max_amt))
-        # Round to 2 decimal places
         loan_amount = Decimal(f"{raw_amt:.2f}")
 
-        # Generate interest rate (percentage, e.g. 5.45)
+        # Interest rate is stored in percentage points (e.g. 5.45 for 5.45%)
         raw_rate = rng.uniform(float(min_rate), float(max_rate))
         interest_rate = Decimal(f"{raw_rate:.2f}")
 
-        # Status: Active or Closed
         is_active = rng.random() < ACTIVE_PROBABILITY
 
         if is_active:
             status = "Active"
-            # Remaining balance: between 1% and 99% of original amount
-            # Occasional edge case: exactly paid down or high balance
+            # Sample active balance within 5%–98% of principal and clamp below principal
             balance_ratio = rng.uniform(0.05, 0.98)
             raw_balance = float(loan_amount) * balance_ratio
             loan_balance = Decimal(f"{raw_balance:.2f}")
-            # Ensure balance does not exceed amount
             if loan_balance > loan_amount:
                 loan_balance = loan_amount
         else:
             status = "Closed"
-            # Closed loans have zero outstanding balance
+            # Closed loans carry zero outstanding balance
             loan_balance = Decimal("0.00")
 
-        # Dates
         start_offset = rng.randint(0, 1200)
         start_d = base_start_date + timedelta(days=start_offset)
         duration_years = rng.choice([3, 5, 7, 10, 15, 30]) if l_type == "Mortgage" else rng.choice([2, 3, 4, 5, 7])
@@ -267,16 +255,13 @@ def populate_research_database(
     with psycopg.connect(
         host=host, port=port, dbname=dbname, user=user, password=password
     ) as conn:
-        # Ensure customer pool exists
         ensure_customer_pool(conn, customer_count=pool_size)
 
         loans = generate_loan_dataset(count=count, seed=seed, customer_pool_size=pool_size)
 
         with conn.cursor() as cur:
-            # Clear existing research loan data in the research database
             cur.execute("TRUNCATE TABLE loan CASCADE;")
 
-            # Bulk insert
             rows = [
                 (
                     l["loan_id"], l["customer_id"], l["loan_type"],
@@ -343,7 +328,6 @@ def compute_ground_truth(
                 min_bal = Decimal(str(row[6])) if row[6] is not None else Decimal(0)
                 max_bal = Decimal(str(row[7])) if row[7] is not None else Decimal(0)
 
-                # Calculations
                 avg_amount = (sum_amt / Decimal(count)) if count > 0 else Decimal(0)
 
                 if sum_bal > 0:
@@ -379,27 +363,22 @@ def verify_dataset_integrity(
     password = get_db_password()
     with psycopg.connect(host=host, port=port, dbname=dbname, user=user, password=password) as conn:
         with conn.cursor() as cur:
-            # 1. Total records
             cur.execute("SELECT COUNT(*) FROM loan;")
             total_records = cur.fetchone()[0]
 
-            # 2. Status counts
             cur.execute("SELECT status, COUNT(*) FROM loan GROUP BY status ORDER BY status;")
             status_counts = dict(cur.fetchall())
 
-            # 3. Invariant: balance <= amount
+            # Financial invariants: balance <= amount, closed balance == 0, valid active ranges
             cur.execute("SELECT COUNT(*) FROM loan WHERE loan_balance > loan_amount;")
             excess_balance_count = cur.fetchone()[0]
 
-            # 4. Invariant: closed loans have balance == 0
             cur.execute("SELECT COUNT(*) FROM loan WHERE LOWER(TRIM(status)) = 'closed' AND loan_balance != 0;")
             closed_with_balance = cur.fetchone()[0]
 
-            # 5. Invariant: active loans have valid balance
             cur.execute("SELECT COUNT(*) FROM loan WHERE LOWER(TRIM(status)) = 'active' AND (loan_balance < 0 OR loan_amount <= 0);")
             invalid_active = cur.fetchone()[0]
 
-            # 6. Foreign key integrity
             cur.execute("""
                 SELECT COUNT(*) FROM loan l 
                 LEFT JOIN customer c ON l.customer_id = c.customer_id 
@@ -471,29 +450,24 @@ def main():
     print(f"[*] FHE Research Dataset Utility")
     print(f"[*] Target Database: {args.dbname}")
 
-    # Safety check
     if args.dbname.strip().lower() == ORIGINAL_PRODUCTION_DB.lower():
         print(f"[!] ERROR: Target database is the production database '{ORIGINAL_PRODUCTION_DB}'. Aborting for data safety.")
         sys.exit(1)
 
     if not args.verify_only:
-        # Step A: Create database if missing
         created = create_research_database_if_not_exists(dbname=args.dbname)
         if created:
             print(f"[+] Created separate research database: '{args.dbname}'")
         else:
             print(f"[*] Research database '{args.dbname}' already exists.")
 
-        # Step B: Initialize schema
         initialize_research_schema(dbname=args.dbname)
         print(f"[+] Initialized schema in '{args.dbname}' (customer, loan tables).")
 
-        # Step C: Populate dataset
         print(f"[*] Generating and inserting {args.count} synthetic loans (seed={args.seed})...")
         populate_research_database(count=args.count, seed=args.seed, dbname=args.dbname)
         print(f"[+] Successfully populated {args.count} records.")
 
-    # Step D: Compute and display ground truth and integrity
     integrity = verify_dataset_integrity(dbname=args.dbname)
     truth = compute_ground_truth(dbname=args.dbname)
     print_ground_truth_report(args.dbname, truth, integrity=integrity)

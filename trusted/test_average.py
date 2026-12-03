@@ -40,7 +40,6 @@ def get_loan_amounts():
 
 
 def main():
-    # 1. Retrieve actual loan amounts
     loan_amounts = get_loan_amounts()
 
     if not loan_amounts:
@@ -53,7 +52,6 @@ def main():
     print("Number of loans:", count)
     print(f"Expected average: ${expected_average:.2f}")
 
-    # 2. Create trusted CKKS context
     context = ts.context(
         ts.SCHEME_TYPE.CKKS,
         poly_modulus_degree=8192,
@@ -62,10 +60,9 @@ def main():
 
     context.global_scale = 2**45
 
-    # Needed to sum encrypted vector elements
+    # Galois keys enable homomorphic vector summation across slots
     context.generate_galois_keys()
 
-    # 3. Encrypt the entire loan portfolio
     encrypted_loans = ts.ckks_vector(
         context,
         loan_amounts
@@ -73,7 +70,6 @@ def main():
 
     print("\nLoan portfolio encrypted.")
 
-    # 4. Upload encrypted data
     upload_response = requests.post(
         f"{CLOUD_URL}/api/encrypted-data",
         json={
@@ -89,13 +85,13 @@ def main():
 
     print("Encrypted loan portfolio uploaded.")
 
-    # 5. Export context WITHOUT secret key
+    # Export public context without the secret key
     public_context = context.serialize(
         save_secret_key=False,
         save_galois_keys=True
     )
 
-    # 6. Feature 3: Request encrypted SUM ONLY (no count sent to cloud)
+    # Request encrypted sum only so record count stays hidden from cloud
     sum_response = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
         json={
@@ -111,7 +107,6 @@ def main():
 
     print("Docker completed encrypted summation (no count sent to cloud).")
 
-    # 7. Receive encrypted sum and decrypt on trusted side
     sum_bytes = base64.b64decode(
         sum_response.json()["ciphertext"],
         validate=True
@@ -119,10 +114,10 @@ def main():
     encrypted_sum_vector = ts.ckks_vector_from(context, sum_bytes)
     decrypted_sum = encrypted_sum_vector.decrypt()[0]
 
-    # 8. Trusted-side division by plaintext loan count
+    # Divide on trusted side after decryption to preserve multiplicative depth and accuracy
     trusted_side_average = decrypted_sum / count
 
-    # Optional: Also query legacy cloud average for numerical comparison
+    # Compare against legacy cloud-side division endpoint
     legacy_average = None
     try:
         legacy_response = requests.post(
@@ -140,7 +135,6 @@ def main():
     except Exception:
         pass
 
-    # 9. Compare results
     trusted_diff = abs(trusted_side_average - expected_average)
 
     print("\n--- RESULTS ---")

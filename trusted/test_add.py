@@ -54,7 +54,6 @@ def upload_encrypted_data(encrypted_vector):
 
 
 def main():
-    # 1. Retrieve actual loan amounts
     loan_amounts = get_loan_amounts()
 
     if len(loan_amounts) != 2:
@@ -67,7 +66,6 @@ def main():
     print("Loan amounts:", loan_amounts)
     print(f"Expected sum: ${expected:.2f}")
 
-    # 2. Create trusted FHE context
     context = ts.context(
         ts.SCHEME_TYPE.CKKS,
         poly_modulus_degree=8192,
@@ -75,24 +73,21 @@ def main():
     )
     context.global_scale = 2**40
 
-    # 3. Encrypt separately
     encrypted_a = ts.ckks_vector(context, [a])
     encrypted_b = ts.ckks_vector(context, [b])
 
     print("\nLoan amounts encrypted.")
 
-    # 4. Upload both ciphertexts to Docker
     first_id = upload_encrypted_data(encrypted_a)
     second_id = upload_encrypted_data(encrypted_b)
 
     print("Encrypted values uploaded to Docker.")
 
-    # 5. Serialize context WITHOUT secret key
+    # Export public context without the secret key
     public_context = context.serialize(
         save_secret_key=False
     )
 
-    # 6. Request encrypted addition
     response = requests.post(
         f"{CLOUD_URL}/api/compute/add",
         json={
@@ -107,13 +102,11 @@ def main():
 
     print("Docker performed encrypted addition.")
 
-    # 7. Receive encrypted result
     result_bytes = base64.b64decode(
         response.json()["ciphertext"],
         validate=True
     )
 
-    # 8. Decrypt on trusted side
     encrypted_result = ts.ckks_vector_from(
         context,
         result_bytes
@@ -121,7 +114,6 @@ def main():
 
     result = encrypted_result.decrypt()[0]
 
-    # 9. Verify calculation
     difference = abs(expected - result)
 
     print(f"\nExpected sum: ${expected:.2f}")
