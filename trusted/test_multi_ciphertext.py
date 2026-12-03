@@ -1,6 +1,6 @@
 """
-Feature 9 — Multi-Ciphertext Processing, Cloud Aggregation, Cleanup,
-Boundary Testing (1, 13, 100, 4,096, 4,097), and Security Test Suite.
+Multi-ciphertext chunking, cloud aggregation, cleanup, boundary (1, 13, 100, 4,096, 4,097),
+and security test suite.
 
 Run with:
     python -m trusted.test_multi_ciphertext
@@ -112,9 +112,7 @@ def main():
     print("  Feature 9 — Multi-Ciphertext Processing & Cleanup Test Suite")
     print("=" * 72)
 
-    # ------------------------------------------------------------------
-    # 1. Chunking & Input Validation Tests
-    # ------------------------------------------------------------------
+    # Chunking and input validation tests
     print("\n--- 1. Chunking & Input Validation ---")
 
     c1 = chunk_values([42.5])
@@ -161,13 +159,11 @@ def main():
         except ValueError as exc:
             check(label, True, str(exc))
 
-    # ------------------------------------------------------------------
-    # 2. Cloud Multi-Ciphertext Security & Validation Guards
-    # ------------------------------------------------------------------
+    # Cloud multi-ciphertext security and validation guards
     print("\n--- 2. Cloud Multi-Ciphertext Security & Validation Guards ---")
     pub_ctx = fhe_public_context()
 
-    # Build a disposable private context to confirm cloud rejects secret keys on chunked routes
+    # Disposable private context to verify cloud rejects secret keys
     priv_ctx = ts.context(
         ts.SCHEME_TYPE.CKKS,
         poly_modulus_degree=POLY_MODULUS_DEGREE,
@@ -176,7 +172,7 @@ def main():
     priv_ctx.global_scale = GLOBAL_SCALE
     priv_b64 = base64.b64encode(priv_ctx.serialize(save_secret_key=True)).decode("ascii")
 
-    # Upload an unpadded pair (size 4096 and size 1) to verify cloud blocks silent broadcast!
+    # Upload mismatched slot sizes (4096 vs 1) to verify silent broadcasting is blocked
     id_full = cloud_store_ciphertext(fhe_encrypt([1.5] * 4096))
     id_one = cloud_store_ciphertext(fhe_encrypt([2.5]))
     try:
@@ -236,9 +232,7 @@ def main():
     finally:
         cloud_delete_ciphertexts([id_full, id_one])
 
-    # ------------------------------------------------------------------
-    # 3. Temporary Ciphertext Cleanup & Failure-Path Cleanup Tests
-    # ------------------------------------------------------------------
+    # Temporary ciphertext cleanup and failure-path cleanup tests
     print("\n--- 3. Temporary Ciphertext Cleanup ---")
     stored_before = get_cloud_stored_count()
     tmp_id = cloud_store_ciphertext(fhe_encrypt([10.0, 20.0]))
@@ -251,7 +245,7 @@ def main():
         r_del.status_code == 200 and r_get_after.status_code == 404 and get_cloud_stored_count() == stored_before,
     )
 
-    # Failed compute request with cleanup=True must still delete temporary ciphertext!
+    # Failed compute request with cleanup=True must still delete temporary ciphertext
     fail_id = cloud_store_ciphertext(fhe_encrypt([10.0, 20.0]))
     r_fail = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
@@ -264,18 +258,16 @@ def main():
         f"stored_ciphertexts={get_cloud_stored_count()}",
     )
 
-    # ------------------------------------------------------------------
-    # 4. Controlled 4,097-Element Padding & Anti-Broadcast Test
-    # ------------------------------------------------------------------
+    # Controlled 4,097-element padding and anti-broadcast test
     print("\n--- 4. Controlled 4,097-Element Padding & Alignment Test ---")
-    # 4096 values of 100.0 + 1 value of 50000.0 -> sum = 459,600.0, avg = 112.17964364...
+    # 4096 values of 100.0 + 1 value of 50000.0 -> sum = 459,600.0
     ctrl_amts = [100.0] * 4096 + [50000.0]
     ctrl_rates = [4.0] * 4096 + [12.0]
     ctrl_bals = [100.0] * 4096 + [50000.0]
 
     exp_ctrl_sum = Decimal("459600.00")
     exp_ctrl_avg = exp_ctrl_sum / Decimal(4097)
-    # Weighted rate: (4*100*4096 + 12*50000) / (100*4096 + 50000) = (1638400 + 600000) / 459600 = 2238400 / 459600
+    # Weighted rate: (4*100*4096 + 12*50000) / (100*4096 + 50000) = 2238400 / 459600
     exp_ctrl_rate = Decimal("2238400") / Decimal("459600")
 
     fhe_ctrl_sum = calculate_fhe_total_balance(ctrl_amts)
@@ -303,12 +295,9 @@ def main():
         f"stored_ciphertexts={get_cloud_stored_count()}",
     )
 
-    # ------------------------------------------------------------------
-    # 5. Boundary Tests: 1, 13, 100, 4,096, and 4,097 Loans
-    # ------------------------------------------------------------------
+    # Boundary tests across 1, 13, 100, 4,096, and 4,097 loans
     print("\n--- 5. Boundary Tests (1, 13, 100, 4,096, and 4,097 Loans) ---")
 
-    # 5a. 1 loan
     amts_1, bals_1, rates_1 = [Decimal("25000.00")], [Decimal("18500.50")], [Decimal("6.75")]
     avg_1, bal_1, rate_1 = exact_ground_truth(amts_1, bals_1, rates_1)
     f_avg_1 = calculate_fhe_average([float(x) for x in amts_1])
@@ -322,7 +311,6 @@ def main():
         f"avg=${f_avg_1:.2f}, bal=${f_bal_1:.2f}, rate={f_rate_1:.4f}%",
     )
 
-    # 5b. 13, 100, 4,096, and 4,097 database boundary tests
     db_matrix = [
         ("Capstone", 13, ["active", "all"]),
         ("Capstone_Research", 100, ["active", "all", "closed"]),
@@ -375,9 +363,7 @@ def main():
                 f"avg_err={avg_err:.3e} ({t_avg:.0f}ms) | bal_err={bal_err:.3e} ({t_bal:.0f}ms) | {rate_msg}",
             )
 
-    # ------------------------------------------------------------------
-    # 6. Repeated Multi-Ciphertext Memory & Cleanup Stability Check
-    # ------------------------------------------------------------------
+    # Repeated multi-ciphertext memory and cleanup stability check
     print("\n--- 6. Repeated Multi-Ciphertext Cleanup & Memory Stability ---")
     amts_4097, bals_4097, rates_4097 = fetch_db_vectors("Capstone_Research_4097", "all")
     amts_f = [float(x) for x in amts_4097]

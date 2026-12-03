@@ -1,26 +1,13 @@
 
 """
-Trusted Backend API — Port 5001
+Trusted Backend API (Port 5001).
 
-Responsibilities:
-  - Receives analytics requests from the frontend (or test clients)
-  - Validates input and retrieves loan data from PostgreSQL
-  - Coordinates the analytics workflow:
-      1. Fetches plaintext loan values from the database
-      2. Sends plaintext values to the FHE Processing Service for encryption
-      3. Forwards ciphertext to the Docker Cloud API
-      4. Requests encrypted computation from the Docker Cloud API
-      5. Sends the encrypted result to the FHE Processing Service for decryption
-      6. Performs any plaintext post-processing (e.g., computing averages)
-      7. Returns the final JSON result to the caller
-  - Does NOT import or use TenSEAL — all cryptographic operations are
-    delegated to the FHE Processing Service (port 5002)
-  - Does NOT send the secret key or plaintext loan values to the cloud
+Retrieves loan records from PostgreSQL, coordinates chunked encryption/decryption
+with the FHE Processing Service (port 5002), dispatches homomorphic computations
+to the Docker Cloud API (port 5000), performs trusted-side divisions, and hosts
+the frontend dashboard from frontend/ on the same origin.
 
-Communication:
-  - Frontend / test clients  →  this service  (port 5001)
-  - This service  →  FHE Processing Service   (port 5002, localhost only)
-  - This service  →  Docker Cloud API          (port 5000)
+Does not import TenSEAL or expose secret keys or plaintext loan data to the cloud.
 """
 
 import base64
@@ -34,44 +21,24 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from trusted.key_manager import POLY_MODULUS_DEGREE, get_or_create_auth_token
 
-# Frontend is served directly from this trusted backend (same-origin).
-# No CORS middleware is needed.
+# Frontend is served on the same origin, so CORS middleware is unnecessary.
 _FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
 app = Flask(__name__, static_folder=_FRONTEND_DIR, static_url_path="")
 
-# ---------------------------------------------------------------------------
-# CKKS Multi-Ciphertext Chunking Constants (Feature 9)
-# ---------------------------------------------------------------------------
-
-# Single-ciphertext CKKS slot capacity: N / 2 = 4,096 slots for N = 8,192
+# CKKS single-ciphertext slot limit (N / 2 = 4,096 for N = 8,192) and batch bound
 MAX_CKKS_SLOTS = POLY_MODULUS_DEGREE // 2
-
-# Upper bound on ciphertext chunks per analytics request (matches cloud MAX_CHUNKS)
 MAX_CHUNKS = 100
 MAX_PORTFOLIO_RECORDS = MAX_CKKS_SLOTS * MAX_CHUNKS
 
-# ---------------------------------------------------------------------------
-# Service URLs
-# ---------------------------------------------------------------------------
-
-# FHE Processing Service — always localhost, port 5002
 FHE_SERVICE_URL = "http://127.0.0.1:5002"
-
-# Docker Cloud API — localhost port-forwarded from the container
 CLOUD_URL = "http://127.0.0.1:5000"
 
-# ---------------------------------------------------------------------------
-# Database configuration
-#
-# Prefer the DB_PASSWORD environment variable for automated testing and
-# scripted startup. Fall back to an interactive prompt for local development.
-# Never commit credentials to version control.
-# ---------------------------------------------------------------------------
+# Prefer DB_PASSWORD env var for automation; fall back to prompt in local dev.
 db_password = os.environ.get("DB_PASSWORD") or getpass("Enter PostgreSQL password: ")
 
 
 def connect_db():
-    """Open and return a PostgreSQL connection."""
+    """Open and return a PostgreSQL connection to the Capstone database."""
     return psycopg.connect(
         host="localhost",
         port=5432,
@@ -81,20 +48,8 @@ def connect_db():
     )
 
 
-# ---------------------------------------------------------------------------
-# Database queries
-# ---------------------------------------------------------------------------
-
 def get_loan_amounts(status: str) -> list[float]:
-    """
-    Return loan_amount values for loans matching the given status.
-
-    Args:
-        status: 'active', 'closed', or 'all' (already validated by caller).
-
-    Returns:
-        A list of floats. May be empty if no matching loans exist.
-    """
+    """Return ordered loan_amount values matching the validated status filter."""
     with connect_db() as connection:
         with connection.cursor() as cursor:
             cursor.execute("""
@@ -113,15 +68,7 @@ def get_loan_amounts(status: str) -> list[float]:
 
 
 def get_loan_balances(status: str) -> list[float]:
-    """
-    Return loan_balance values for loans matching the given status.
-
-    Args:
-        status: 'active', 'closed', or 'all' (already validated by caller).
-
-    Returns:
-        A list of floats. May be empty if no matching loans exist.
-    """
+    """Return ordered loan_balance values matching the validated status filter."""
     with connect_db() as connection:
         with connection.cursor() as cursor:
             cursor.execute("""
@@ -141,23 +88,9 @@ def get_loan_balances(status: str) -> list[float]:
 
 def get_rates_and_balances(status: str) -> tuple[list[float], list[float]]:
     """
-    Return (interest_rates, loan_balances) for loans matching the given status.
-
-    Both lists are ordered by loan_id so each index position corresponds to the
-    same loan — row alignment is essential for element-wise FHE multiplication.
-
-    Only rows where BOTH interest_rate AND loan_balance are non-null are returned.
-
-    Args:
-        status: 'active', 'closed', or 'all' (already validated by caller).
-
-    Returns:
-        A 2-tuple (rates, balances). Both lists have the same length. May be
-        empty if no matching loans exist.
-
-    Note:
-        interest_rate is stored as a percentage (e.g. 5.25, not 0.0525).
-        The weighted average result is therefore in percentage points.
+    Return aligned (interest_rates, loan_balances) lists ordered by loan_id so
+    paired slots correspond to the same loan during element-wise multiplication.
+    Rates remain in percentage points (e.g., 5.25 represents 5.25%).
     """
     with connect_db() as connection:
         with connection.cursor() as cursor:
@@ -179,16 +112,7 @@ def get_rates_and_balances(status: str) -> tuple[list[float], list[float]]:
     return rates, balances
 
 
-
-# ---------------------------------------------------------------------------
-# FHE Service helpers
-#
-# These functions call the local FHE Processing Service (port 5002).
-# They authenticate using the shared token and handle serialization so
-# the rest of the code works with plain Python values and base64 strings.
-# ---------------------------------------------------------------------------
-
-# Authentication token for communicating with the FHE Processing Service
+# Shared bearer token for authenticating local calls to the FHE Processing Service
 FHE_AUTH_TOKEN = get_or_create_auth_token()
 
 
@@ -201,19 +125,7 @@ def _fhe_headers() -> dict[str, str]:
 
 
 def fhe_encrypt(values: list[float]) -> str:
-    """
-    Encrypt a list of floats via the FHE Processing Service.
-
-    Args:
-        values: Plaintext financial values to encrypt.
-
-    Returns:
-        A base64-encoded ciphertext string.
-
-    Raises:
-        requests.RequestException: If the FHE service is unreachable.
-        ValueError: If the service returns an error response.
-    """
+    """Encrypt plaintext values via the FHE service and return Base64 ciphertext."""
     response = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": values},
@@ -226,23 +138,11 @@ def fhe_encrypt(values: list[float]) -> str:
     if "error" in result:
         raise ValueError(f"FHE encryption error: {result['error']}")
 
-    return result["ciphertext"]  # base64 string
+    return result["ciphertext"]
 
 
 def fhe_decrypt(ciphertext_b64: str) -> list[float]:
-    """
-    Decrypt a ciphertext via the FHE Processing Service.
-
-    Args:
-        ciphertext_b64: Base64-encoded ciphertext returned by the cloud.
-
-    Returns:
-        A list of decrypted float values.
-
-    Raises:
-        requests.RequestException: If the FHE service is unreachable.
-        ValueError: If the service returns an error response.
-    """
+    """Decrypt a Base64 ciphertext via the FHE service and return float values."""
     response = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": ciphertext_b64},
@@ -255,48 +155,21 @@ def fhe_decrypt(ciphertext_b64: str) -> list[float]:
     if "error" in result:
         raise ValueError(f"FHE decryption error: {result['error']}")
 
-    return result["values"]  # list of floats
+    return result["values"]
 
 
 def fhe_public_context() -> str:
-    """
-    Fetch the public CKKS context (no secret key) from the FHE service.
-
-    Returns:
-        A base64-encoded public context string, ready to send to the cloud.
-
-    Raises:
-        requests.RequestException: If the FHE service is unreachable.
-    """
+    """Fetch the Base64 public CKKS context (evaluation keys only) from the FHE service."""
     response = requests.get(
         f"{FHE_SERVICE_URL}/fhe/public-context",
         timeout=30,
     )
     response.raise_for_status()
-    return response.json()["public_context"]  # base64 string
+    return response.json()["public_context"]
 
-
-# ---------------------------------------------------------------------------
-# Cloud helpers
-#
-# These functions communicate with the Docker Cloud API (port 5000).
-# The backend API is the only component that talks to the cloud — the
-# FHE service has no cloud connection.
-# ---------------------------------------------------------------------------
 
 def cloud_store_ciphertext(ciphertext_b64: str) -> str:
-    """
-    Upload a ciphertext to the Docker cloud.
-
-    Args:
-        ciphertext_b64: Base64-encoded ciphertext.
-
-    Returns:
-        A UUID string (data_id) identifying the stored ciphertext.
-
-    Raises:
-        requests.RequestException: If the cloud is unreachable.
-    """
+    """Upload a Base64 ciphertext to the cloud and return its temporary data_id."""
     response = requests.post(
         f"{CLOUD_URL}/api/encrypted-data",
         json={"ciphertext": ciphertext_b64},
@@ -354,7 +227,7 @@ def cloud_compute_sum(
     if "error" in result:
         raise ValueError(f"Cloud computation error: {result['error']}")
 
-    return result["ciphertext"]  # base64 string
+    return result["ciphertext"]
 
 
 def cloud_compute_sum_chunks(
@@ -362,10 +235,7 @@ def cloud_compute_sum_chunks(
     public_context_b64: str,
     cleanup: bool = False,
 ) -> str:
-    """
-    Ask the Docker cloud to homomorphically aggregate and sum multiple
-    equal-length ciphertext chunks, returning a single aggregate ciphertext.
-    """
+    """Homomorphically aggregate and sum one or more equal-length ciphertext chunks."""
     if not data_ids:
         raise ValueError("data_ids must be a non-empty list")
 
@@ -399,10 +269,7 @@ def cloud_compute_weighted_sum(
     public_context_b64: str,
     cleanup: bool = False,
 ) -> tuple[str, str]:
-    """
-    Ask the Docker cloud to compute the encrypted weighted sum for a single
-    (rates, balances) ciphertext pair.
-    """
+    """Compute encrypted weighted numerator and denominator for one ciphertext pair."""
     payload = {
         "rates_id": rates_id,
         "balances_id": balances_id,
@@ -431,10 +298,7 @@ def cloud_compute_weighted_sum_chunks(
     public_context_b64: str,
     cleanup: bool = False,
 ) -> tuple[str, str]:
-    """
-    Ask the Docker cloud to compute encrypted element-wise products and
-    accumulate numerator and denominator across multiple aligned ciphertext chunks.
-    """
+    """Aggregate encrypted rate * balance numerators and balance denominators across chunks."""
     if not rates_ids or len(rates_ids) != len(balances_ids):
         raise ValueError("rates_ids and balances_ids must be non-empty lists of equal length")
 
@@ -466,15 +330,7 @@ def cloud_compute_weighted_sum_chunks(
 
 
 def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> str:
-    """
-    [Legacy] Ask the Docker cloud to compute the encrypted average.
-
-    Retained for backward compatibility with older tests. In Feature 3,
-    production code uses cloud_compute_sum() and performs division on the
-    trusted side.
-
-    The cloud performs: encrypted_sum * (1.0 / count)
-    """
+    """Legacy cloud-side averaging helper kept for older test compatibility; production divides on the trusted side."""
     response = requests.post(
         f"{CLOUD_URL}/api/compute/average",
         json={
@@ -490,18 +346,11 @@ def cloud_compute_average(data_id: str, count: int, public_context_b64: str) -> 
     if "error" in result:
         raise ValueError(f"Cloud computation error: {result['error']}")
 
-    return result["ciphertext"]  # base64 string
+    return result["ciphertext"]
 
-
-# ---------------------------------------------------------------------------
-# Multi-Ciphertext Chunking & Input Validation (Feature 9)
-# ---------------------------------------------------------------------------
 
 def _validate_numeric_vector(values: list[float], name: str = "values") -> list[float]:
-    """
-    Validate that values is a non-empty list of finite numbers within the
-    supported portfolio record bound.
-    """
+    """Validate a non-empty list of finite numbers within MAX_PORTFOLIO_RECORDS."""
     if not isinstance(values, list) or len(values) == 0:
         raise ValueError(f"{name} must be a non-empty list")
 
@@ -576,15 +425,8 @@ def chunk_paired_values(
     return rate_chunks, balance_chunks
 
 
-# ---------------------------------------------------------------------------
-# Analytics pipeline
-# ---------------------------------------------------------------------------
-
 def calculate_fhe_average(loan_amounts: list[float]) -> float:
-    """
-    Calculate the average loan amount using FHE with trusted-side averaging
-    and automatic multi-ciphertext chunking for > 4,096 records (Feature 9).
-    """
+    """Compute average loan amount via cloud summation and trusted-side division by true count."""
     if not isinstance(loan_amounts, list) or len(loan_amounts) == 0:
         raise ValueError("Cannot calculate average of an empty loan list")
 
@@ -593,37 +435,30 @@ def calculate_fhe_average(loan_amounts: list[float]) -> float:
 
     uploaded_ids: list[str] = []
     try:
-        # Step 1 & 2: Encrypt each chunk via FHE service and upload to cloud
         for chunk in chunks:
             ciphertext_b64 = fhe_encrypt(chunk)
             uploaded_ids.append(cloud_store_ciphertext(ciphertext_b64))
 
-        # Step 3: Get public context from FHE service (no secret key)
         public_context_b64 = fhe_public_context()
 
-        # Step 4: Ask cloud to aggregate and sum encrypted chunks (no count sent)
+        # Cloud receives ciphertexts only; count stays trusted so division happens after decryption
         sum_ciphertext_b64 = cloud_compute_sum_chunks(
             data_ids=uploaded_ids,
             public_context_b64=public_context_b64,
             cleanup=True,
         )
     finally:
-        # Guarantee cleanup of any uploaded chunks even on partial/compute failure
         cloud_delete_ciphertexts(uploaded_ids)
 
-    # Step 5: Decrypt single aggregate sum via FHE service
     decrypted_values = fhe_decrypt(sum_ciphertext_b64)
     decrypted_sum = decrypted_values[0]
 
-    # Step 6: Trusted-side division by TRUE unpadded loan count
+    # Divide by unpadded loan count (ignoring trailing zero-pad slots)
     return float(decrypted_sum / count)
 
 
 def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
-    """
-    Calculate the total outstanding loan balance using FHE encrypted summation
-    with automatic multi-ciphertext chunking for > 4,096 records (Feature 9).
-    """
+    """Compute total outstanding loan balance via chunked FHE summation."""
     if not isinstance(loan_balances, list) or len(loan_balances) == 0:
         raise ValueError("Cannot calculate total balance of an empty loan list")
 
@@ -631,15 +466,12 @@ def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
 
     uploaded_ids: list[str] = []
     try:
-        # Step 1 & 2: Encrypt each chunk via FHE service and upload to cloud
         for chunk in chunks:
             ciphertext_b64 = fhe_encrypt(chunk)
             uploaded_ids.append(cloud_store_ciphertext(ciphertext_b64))
 
-        # Step 3: Get public context from FHE service (no secret key)
         public_context_b64 = fhe_public_context()
 
-        # Step 4: Ask cloud to aggregate and sum encrypted chunks
         sum_ciphertext_b64 = cloud_compute_sum_chunks(
             data_ids=uploaded_ids,
             public_context_b64=public_context_b64,
@@ -648,7 +480,6 @@ def calculate_fhe_total_balance(loan_balances: list[float]) -> float:
     finally:
         cloud_delete_ciphertexts(uploaded_ids)
 
-    # Step 5: Decrypt single aggregate sum via FHE service
     decrypted_values = fhe_decrypt(sum_ciphertext_b64)
     decrypted_sum = decrypted_values[0]
 
@@ -659,12 +490,7 @@ def calculate_fhe_weighted_average_rate(
     rates: list[float],
     balances: list[float],
 ) -> float:
-    """
-    Calculate the balance-weighted average interest rate using FHE with
-    lockstep multi-ciphertext chunking for > 4,096 records (Feature 9).
-
-    Formula: SUM(rate × balance) / SUM(balance)
-    """
+    """Compute SUM(rate * balance) / SUM(balance) via lockstep chunked FHE aggregation."""
     if not isinstance(rates, list) or len(rates) == 0:
         raise ValueError("Cannot calculate weighted average of an empty loan list")
 
@@ -685,15 +511,12 @@ def calculate_fhe_weighted_average_rate(
     rates_ids: list[str] = []
     balances_ids: list[str] = []
     try:
-        # Step 1 & 2: Encrypt and upload paired rate & balance chunks
         for r_chunk, b_chunk in zip(rate_chunks, balance_chunks):
             rates_ids.append(cloud_store_ciphertext(fhe_encrypt(r_chunk)))
             balances_ids.append(cloud_store_ciphertext(fhe_encrypt(b_chunk)))
 
-        # Step 3: Fetch public context (includes relin + galois keys, no secret key)
         public_context_b64 = fhe_public_context()
 
-        # Step 4: Cloud computes enc(SUM(rate×balance)) and enc(SUM(balance)) across all chunks
         numerator_b64, denominator_b64 = cloud_compute_weighted_sum_chunks(
             rates_ids=rates_ids,
             balances_ids=balances_ids,
@@ -703,14 +526,12 @@ def calculate_fhe_weighted_average_rate(
     finally:
         cloud_delete_ciphertexts(rates_ids + balances_ids)
 
-    # Step 5: Decrypt both aggregate results in the trusted environment
     numerator_values = fhe_decrypt(numerator_b64)
     denominator_values = fhe_decrypt(denominator_b64)
 
-    decrypted_numerator = numerator_values[0]      # SUM(rate × balance)
-    decrypted_denominator = denominator_values[0]  # SUM(balance)
+    decrypted_numerator = numerator_values[0]
+    decrypted_denominator = denominator_values[0]
 
-    # Step 6: Trusted-side division
     if abs(decrypted_denominator) < 0.01:
         raise ValueError(
             "Total outstanding balance is effectively zero; "
@@ -720,21 +541,9 @@ def calculate_fhe_weighted_average_rate(
     return float(decrypted_numerator / decrypted_denominator)
 
 
-# ---------------------------------------------------------------------------
-# Flask endpoints
-# ---------------------------------------------------------------------------
-
 @app.route("/api/loan-count", methods=["GET"])
 def get_loan_count():
-    """
-    Return the number of loans matching the given status filter.
-
-    Query parameter:
-        status: 'active', 'closed', or 'all' (default: 'all')
-
-    Response (200):
-        {"loan_status": "active", "loan_count": 13}
-    """
+    """Return loan count matching ?status=active|closed|all (default: all)."""
     status = request.args.get("status", "all")
     status = status.strip().lower()
 
@@ -767,35 +576,10 @@ def get_loan_count():
 @app.route("/api/analytics", methods=["POST"])
 def get_analytics():
     """
-    Perform a privacy-preserving FHE analytics computation on the loan portfolio.
-
-    Request body:
-        {
-            "operation": "average_interest_rate",  // or others below
-            "loan_status": "active"                // or "closed" or "all"
-        }
-
-    Supported operations:
-        - "average_loan_amount":             Average of loan_amount values (FHE, trusted division)
-        - "total_balance":                   Sum of loan_balance values (FHE)
-        - "outstanding_balance":             Alias for total_balance (FHE)
-        - "average_interest_rate":           Balance-weighted avg interest rate (FHE, trusted division)
-        - "weighted_average_interest_rate":  Alias for average_interest_rate
-
-    Success response (200):
-        {
-            "success": true,
-            "loan_status": "active",
-            "operation": "average_interest_rate",
-            "result": 5.4395,
-            "unit": "%",
-            "loan_count": 13,
-            "approximate": true
-        }
-
-    The "approximate" field indicates this result was produced by FHE and may
-    differ from an exact plaintext calculation by a small amount.
-    Interest rate results are in percentage points (e.g. 5.44 means 5.44%).
+    Run an FHE portfolio calculation (average_loan_amount, total_balance/
+    outstanding_balance, or average_interest_rate/weighted_average_interest_rate)
+    for loan_status in {'active', 'closed', 'all'}. Sets approximate=True
+    because CKKS results carry small floating-point noise.
     """
     data = request.get_json(silent=True)
 
@@ -856,7 +640,6 @@ def get_analytics():
             unit = "%"
             loan_count = len(rates)
 
-        # Return decrypted result to frontend
         return jsonify({
             "success": True,
             "loan_status": status,
@@ -889,9 +672,10 @@ def get_analytics():
             "error": "FHE computation failed"
         }), 500
 
-# sends each loan to the frontend so the user can see the loans before doing the calculations
+
 @app.route("/api/getloans", methods=["GET"])
 def get_loans():
+    """Return all non-null loans serialized for the frontend loan portfolio table."""
     try:
         with connect_db() as connection:
             with connection.cursor() as cursor:

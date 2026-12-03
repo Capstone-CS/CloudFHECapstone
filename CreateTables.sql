@@ -40,7 +40,7 @@ CREATE TABLE financial_account (
 );
 
 
--- Financial Transcation
+-- Financial Transaction
 CREATE TABLE financial_transaction (
     transaction_id INT PRIMARY KEY,
     account_id INT REFERENCES financial_account(account_id),

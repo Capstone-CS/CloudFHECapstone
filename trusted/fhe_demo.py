@@ -47,7 +47,6 @@ def create_context():
 
 
 def upload_ciphertext(encrypted_bytes):
-    # Convert encrypted bytes into a JSON-safe string
     encoded = base64.b64encode(
         encrypted_bytes
     ).decode("ascii")
@@ -77,7 +76,6 @@ def retrieve_ciphertext(data_id):
 
 
 def main():
-    # 1. Retrieve loan amounts from PostgreSQL
     loan_amounts = get_loan_amounts()
 
     if not loan_amounts:
@@ -86,37 +84,30 @@ def main():
 
     print("Original loan amounts:", loan_amounts)
 
-    # 2. Create encryption context
     context = create_context()
 
-    # 3. Encrypt loan amounts
     encrypted_loans = ts.ckks_vector(
         context, loan_amounts
     )
 
-    # 4. Serialize ciphertext into bytes
     encrypted_bytes = encrypted_loans.serialize()
 
     print("\nEncryption successful!")
     print("Encrypted data size:", len(encrypted_bytes), "bytes")
 
-    # 5. Upload encrypted data to Docker
     data_id = upload_ciphertext(encrypted_bytes)
 
     print("\nEncrypted data uploaded to Docker!")
     print("Data ID:", data_id)
 
-    # 6. Retrieve encrypted data from Docker
     retrieved_bytes = retrieve_ciphertext(data_id)
 
     print("\nEncrypted data retrieved from Docker!")
 
-    # 7. Reconstruct the encrypted TenSEAL vector
     retrieved_vector = ts.ckks_vector_from(
         context, retrieved_bytes
     )
 
-    # 8. Decrypt locally
     decrypted_loans = retrieved_vector.decrypt()
 
     print("\nDecrypted Loan Amounts:")
@@ -132,7 +123,7 @@ def main():
             f"Difference: ${difference:.8f}"
         )
 
-    # 9. Verify accuracy
+    # CKKS is approximate, so verify round-trip values match within one cent
     if len(decrypted_loans) == len(loan_amounts) and all(
         abs(a - b) < 0.01
         for a, b in zip(loan_amounts, decrypted_loans)

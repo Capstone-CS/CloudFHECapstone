@@ -1,31 +1,13 @@
 
 """
-Test suite for Feature 1: FHE Processing Service Refactor.
+End-to-end and unit regression test suite for FHEasy.
 
-These tests verify the architecture separation introduced in this branch:
-  - The FHE Processing Service (port 5002) can encrypt and decrypt values
-  - The public context exported by the FHE service contains no secret key
-  - The Docker Cloud (port 5000) can perform an encrypted average using the
-    public context from the FHE service
-  - The Backend API (port 5001) coordinates the full workflow
+Verifies FHE Processing Service isolation and auth (port 5002), persistent DPAPI
+key management and Windows ACL recovery, Docker Cloud operations and private-context
+guards (port 5000), financial analytics pipelines, and Backend API endpoints (port 5001).
 
-HOW TO RUN:
------------
-Prerequisites:
-  1. Start the FHE Processing Service:
-         python trusted/fhe_service.py
-  2. Start the Docker Cloud:
-         docker build -t fhe-cloud ./cloud
-         docker run --rm -p 127.0.0.1:5000:5000 --name fhe-cloud-container fhe-cloud
-  3. Start the Backend API (with PostgreSQL running and DB_PASSWORD set):
-         DB_PASSWORD=<password> python trusted/api.py
-
-Then run this script from the repository root:
-     python trusted/test_fhe_service.py
-
-Tests that require PostgreSQL will be skipped automatically if the database
-is unavailable. Tests that require the FHE service or cloud will report the
-failure clearly rather than raising an unhandled exception.
+Run with:
+    python -m trusted.test_fhe_service
 """
 
 import base64
@@ -90,9 +72,7 @@ def run_test(label: str, fn):
     return status
 
 
-# ---------------------------------------------------------------------------
-# Tests — FHE Processing Service
-# ---------------------------------------------------------------------------
+# FHE Processing Service tests
 
 def test_fhe_health():
     """FHE service responds to health check."""
@@ -157,7 +137,6 @@ def test_fhe_decrypt_round_trip():
 
     original = [28500.0, 8000.0, 22000.0]
 
-    # Encrypt
     enc_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": original},
@@ -168,7 +147,6 @@ def test_fhe_decrypt_round_trip():
         return FAIL, f"Encryption failed: {enc_r.text}"
     ct = enc_r.json()["ciphertext"]
 
-    # Decrypt
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": ct},
@@ -179,7 +157,7 @@ def test_fhe_decrypt_round_trip():
         return FAIL, f"Decryption failed: {dec_r.text}"
     decrypted = dec_r.json()["values"]
 
-    # Verify accuracy (CKKS is approximate — sub-cent tolerance)
+    # CKKS uses approximate arithmetic; verify sub-cent tolerance
     errors = [abs(a - b) for a, b in zip(original, decrypted)]
     if any(e > 0.01 for e in errors):
         return FAIL, f"Round-trip error exceeds $0.01: {errors}"
@@ -235,9 +213,7 @@ def test_fhe_decrypt_invalid_ciphertext():
     return FAIL, f"Expected 400, got {r.status_code}: {r.text}"
 
 
-# ---------------------------------------------------------------------------
-# Tests — Docker Cloud
-# ---------------------------------------------------------------------------
+# Docker Cloud tests
 
 def test_cloud_health():
     """Docker cloud responds to health check."""
@@ -250,13 +226,12 @@ def test_cloud_health():
 
 
 def test_cloud_sum_endpoint():
-    """Cloud computes encrypted sum without requiring count (Feature 3)."""
+    """Verify cloud computes encrypted sum without receiving record count."""
     if not _check_service(FHE_SERVICE_URL):
         return SKIP, "FHE service not running"
     if not _check_service(CLOUD_URL):
         return SKIP, "Docker cloud not running"
 
-    # Encrypt 3 values via FHE service
     values = [100.0, 200.0, 300.0]
     enc_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
@@ -268,19 +243,17 @@ def test_cloud_sum_endpoint():
         return FAIL, f"Encryption failed: {enc_r.text}"
     ct_b64 = enc_r.json()["ciphertext"]
 
-    # Upload to cloud
     up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": ct_b64}, timeout=30)
     if not up_r.ok:
         return FAIL, f"Cloud upload failed: {up_r.text}"
     data_id = up_r.json()["data_id"]
 
-    # Get public context
     ctx_r = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10)
     if not ctx_r.ok:
         return FAIL, f"Public context fetch failed: {ctx_r.text}"
     public_ctx_b64 = ctx_r.json()["public_context"]
 
-    # Request compute sum — NOTICE: no count parameter sent!
+    # Cloud computes sum only; count stays on trusted side
     sum_r = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
         json={"data_id": data_id, "public_context": public_ctx_b64},
@@ -295,7 +268,6 @@ def test_cloud_sum_endpoint():
     if not resp_json.get("ciphertext"):
         return FAIL, "Response missing ciphertext"
 
-    # Decrypt sum via FHE service
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": resp_json["ciphertext"]},
@@ -343,24 +315,16 @@ def test_cloud_sum_rejects_private_context():
 
 
 def test_cloud_rejects_private_context():
-    """
-    Cloud rejects a context that contains the secret key.
-
-    This test verifies that the cloud-side is_private() check works
-    even if someone accidentally sent a full context. It requires the
-    FHE service to get a private context for testing (we build one locally).
-    """
+    """Verify cloud-side is_private() rejects contexts containing a secret key."""
     if not _check_service(CLOUD_URL):
         return SKIP, "Docker cloud not running"
 
-    # Build a local private context to test the cloud rejection
     ctx = ts.context(ts.SCHEME_TYPE.CKKS, 8192, [60, 45, 45, 60])
     ctx.global_scale = 2 ** 45
     private_ctx_b64 = base64.b64encode(
         ctx.serialize(save_secret_key=True)
     ).decode("ascii")
 
-    # Upload a dummy ciphertext
     encrypted = ts.ckks_vector(ctx, [1.0, 2.0])
     ct_b64 = base64.b64encode(encrypted.serialize()).decode("ascii")
     up_r = requests.post(f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": ct_b64}, timeout=10)
@@ -368,7 +332,6 @@ def test_cloud_rejects_private_context():
         return FAIL, f"Could not upload test ciphertext: {up_r.text}"
     data_id = up_r.json()["data_id"]
 
-    # Try to run average with private context — should be rejected
     r = requests.post(
         f"{CLOUD_URL}/api/compute/average",
         json={"data_id": data_id, "count": 2, "public_context": private_ctx_b64},
@@ -379,16 +342,10 @@ def test_cloud_rejects_private_context():
     return FAIL, f"Expected 400 rejection, got {r.status_code}: {r.text}"
 
 
-# ---------------------------------------------------------------------------
-# Tests — End-to-end architecture (FHE service + cloud, no DB needed)
-# ---------------------------------------------------------------------------
+# End-to-end architecture tests (FHE service + cloud)
 
 def test_e2e_trusted_side_average_13_loans():
-    """
-    End-to-end Feature 3 test: Trusted-side averaging of 13 synthetic loans.
-    Cloud computes encrypted SUM ONLY; division occurs on the trusted side.
-    Compares accuracy against legacy cloud-side division.
-    """
+    """Verify trusted-side averaging on 13 loans and compare against legacy cloud division."""
     if not _check_service(FHE_SERVICE_URL):
         return SKIP, "FHE service not running"
     if not _check_service(CLOUD_URL):
@@ -399,7 +356,6 @@ def test_e2e_trusted_side_average_13_loans():
     count = len(values)
     expected_average = sum(values) / count
 
-    # 1. Encrypt via FHE service
     enc_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/encrypt",
         json={"values": values},
@@ -410,7 +366,6 @@ def test_e2e_trusted_side_average_13_loans():
         return FAIL, f"Encryption failed: {enc_r.text}"
     ct_b64 = enc_r.json()["ciphertext"]
 
-    # 2. Upload to cloud
     up_r = requests.post(
         f"{CLOUD_URL}/api/encrypted-data", json={"ciphertext": ct_b64}, timeout=30
     )
@@ -418,13 +373,12 @@ def test_e2e_trusted_side_average_13_loans():
         return FAIL, f"Cloud upload failed: {up_r.text}"
     data_id = up_r.json()["data_id"]
 
-    # 3. Get public context from FHE service
     ctx_r = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=10)
     if not ctx_r.ok:
         return FAIL, f"Public context fetch failed: {ctx_r.text}"
     public_ctx_b64 = ctx_r.json()["public_context"]
 
-    # 4. Feature 3: Cloud computes encrypted SUM ONLY (no count sent)
+    # Cloud computes encrypted sum only; count stays on trusted side
     sum_r = requests.post(
         f"{CLOUD_URL}/api/compute/sum",
         json={"data_id": data_id, "public_context": public_ctx_b64},
@@ -434,7 +388,6 @@ def test_e2e_trusted_side_average_13_loans():
         return FAIL, f"Cloud sum failed: {sum_r.text}"
     sum_ct_b64 = sum_r.json()["ciphertext"]
 
-    # 5. Decrypt sum via FHE service
     dec_r = requests.post(
         f"{FHE_SERVICE_URL}/fhe/decrypt",
         json={"ciphertext": sum_ct_b64},
@@ -445,11 +398,10 @@ def test_e2e_trusted_side_average_13_loans():
         return FAIL, f"Decryption failed: {dec_r.text}"
     decrypted_sum = dec_r.json()["values"][0]
 
-    # 6. Trusted-side division by loan count
     new_fhe_average = decrypted_sum / count
     new_diff = abs(new_fhe_average - expected_average)
 
-    # 7. Legacy cloud-side average for comparison (Feature 1 baseline)
+    # Compare accuracy against legacy cloud-side division
     legacy_diff_str = "N/A"
     try:
         leg_r = requests.post(
@@ -552,10 +504,7 @@ def test_calculate_fhe_average_empty_dataset():
 
 
 def test_e2e_total_balance_13_loans():
-    """
-    Feature 4: End-to-end total balance calculation using simulated loan balances.
-    Tests encryption, cloud summation, and decryption (no division).
-    """
+    """Verify end-to-end total balance encryption, cloud summation, and decryption."""
     if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
         return SKIP, "Requires both FHE service and Docker cloud"
 
@@ -623,9 +572,7 @@ def test_calculate_fhe_total_balance_empty_dataset():
         return FAIL, f"Expected ValueError, got {type(exc).__name__}: {exc}"
 
 
-# ---------------------------------------------------------------------------
-# Tests — Backend API (requires all three services + PostgreSQL)
-# ---------------------------------------------------------------------------
+# Backend API end-to-end tests (PostgreSQL + FHE service + Docker cloud)
 
 def test_backend_health_reachable():
     """Backend API is reachable."""
@@ -635,10 +582,7 @@ def test_backend_health_reachable():
 
 
 def test_backend_analytics_average():
-    """
-    Backend /api/analytics returns average_loan_amount for active loans.
-    Requires PostgreSQL, FHE service, and cloud to all be running.
-    """
+    """Backend /api/analytics returns average_loan_amount for active loans."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
 
@@ -655,8 +599,7 @@ def test_backend_analytics_average():
         return FAIL, f"Response indicates failure: {body}"
 
     result = body.get("result")
-    # Historical reference: 13 active loans gave ~$88,115.38
-    # We don't hard-code the expected value because the DB content may differ.
+    # Avoid hardcoding expected value because database records may vary
     if not isinstance(result, (int, float)):
         return FAIL, f"result is not numeric: {result}"
 
@@ -668,10 +611,7 @@ def test_backend_analytics_average():
 
 
 def test_backend_analytics_total_balance_active():
-    """
-    Backend /api/analytics returns total_balance for active loans (Feature 4).
-    Requires PostgreSQL, FHE service, and cloud to all be running.
-    """
+    """Backend /api/analytics returns total_balance for active loans."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
 
@@ -797,24 +737,18 @@ def test_backend_missing_json_body():
 
 
 
-# ---------------------------------------------------------------------------
-# Tests — Feature 5: Weighted Average Interest Rate
-# ---------------------------------------------------------------------------
+# Weighted average interest rate tests
 
 def test_cloud_weighted_sum_endpoint():
-    """
-    Feature 5: Cloud /api/compute/weighted-sum returns numerator + denominator ciphertexts.
-    Controlled input: rates=[3.0, 10.0] balances=[900.0, 100.0]
-    Expected numerator=3700, denominator=1000, weighted_rate=3.7%
-    """
+    """Verify /api/compute/weighted-sum returns numerator and denominator ciphertexts."""
     if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
         return SKIP, "Requires FHE service and Docker cloud"
 
     rates    = [3.0, 10.0]
     balances = [900.0, 100.0]
-    expected_num  = 3.0 * 900.0 + 10.0 * 100.0  # 3700.0
-    expected_den  = 900.0 + 100.0                # 1000.0
-    expected_rate = expected_num / expected_den   # 3.7
+    expected_num  = 3.0 * 900.0 + 10.0 * 100.0
+    expected_den  = 900.0 + 100.0
+    expected_rate = expected_num / expected_den
 
     enc_r  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": rates}, headers=AUTH_HEADERS, timeout=30)
     enc_b  = requests.post(f"{FHE_SERVICE_URL}/fhe/encrypt", json={"values": balances}, headers=AUTH_HEADERS, timeout=30)
@@ -855,7 +789,7 @@ def test_cloud_weighted_sum_endpoint():
 
 
 def test_cloud_weighted_sum_rejects_private_context():
-    """Feature 5: Cloud /api/compute/weighted-sum rejects a private (secret-key) context."""
+    """Verify /api/compute/weighted-sum rejects a context containing the secret key."""
     if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
         return SKIP, "Requires FHE service and Docker cloud"
 
@@ -885,10 +819,7 @@ def test_cloud_weighted_sum_rejects_private_context():
 
 
 def test_e2e_weighted_average_rate_controlled():
-    """
-    Feature 5: Controlled E2E test — rates=[3.0, 10.0], balances=[900.0, 100.0]
-    Expected weighted rate=3.7%, which differs from arithmetic mean=6.5%.
-    """
+    """Verify controlled weighted average (3.7%) differs from simple arithmetic mean (6.5%)."""
     if not _check_service(FHE_SERVICE_URL) or not _check_service(CLOUD_URL):
         return SKIP, "Requires FHE service and Docker cloud"
 
@@ -973,7 +904,7 @@ def test_calculate_fhe_weighted_average_rate_zero_balance():
 
 
 def test_backend_analytics_average_interest_rate():
-    """Feature 5: Backend /api/analytics returns average_interest_rate for active loans."""
+    """Verify /api/analytics returns average_interest_rate for active loans."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
     r = requests.post(
@@ -998,7 +929,7 @@ def test_backend_analytics_average_interest_rate():
 
 
 def test_backend_analytics_weighted_rate_alias():
-    """Feature 5: Backend accepts 'weighted_average_interest_rate' as alias."""
+    """Verify /api/analytics accepts 'weighted_average_interest_rate' as an alias."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
     r = requests.post(
@@ -1015,7 +946,7 @@ def test_backend_analytics_weighted_rate_alias():
 
 
 def test_backend_analytics_weighted_rate_all():
-    """Feature 5: average_interest_rate for all loans."""
+    """Verify /api/analytics average_interest_rate for all loans."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
     r = requests.post(
@@ -1032,7 +963,7 @@ def test_backend_analytics_weighted_rate_all():
 
 
 def test_backend_analytics_weighted_rate_closed_404():
-    """Feature 5: average_interest_rate returns 404 for closed loans when none exist."""
+    """Verify /api/analytics returns 404 for closed loans when none exist."""
     if not _check_service(BACKEND_URL, "/api/loan-count"):
         return SKIP, "Backend API not running"
     r = requests.post(
@@ -1045,9 +976,7 @@ def test_backend_analytics_weighted_rate_closed_404():
     return FAIL, f"Expected 404, got {r.status_code}: {r.text}"
 
 
-# ---------------------------------------------------------------------------
-# Tests — Feature 2: Persistent FHE Key Management & Authentication
-# ---------------------------------------------------------------------------
+# Persistent FHE key management and authentication tests
 
 def test_fhe_encrypt_rejects_unauthorized():
     """FHE service /fhe/encrypt returns 401 when no auth header is provided."""
@@ -1137,12 +1066,8 @@ def test_fhe_constant_time_token_verification():
 
 
 def test_fhe_key_persistence_and_reload():
-    """
-    Verify CKKS key persistence: context created in a directory is saved,
-    reloaded from disk, and successfully decrypts ciphertexts produced before reload.
-    """
+    """Verify CKKS contexts persist to disk and decrypt ciphertexts created before reload."""
     with tempfile.TemporaryDirectory() as tmp_dir:
-        # 1. Create fresh context in isolated directory
         ctx1, pub_bytes1 = load_or_create_ckks_context(tmp_dir)
         key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
         pub_file = os.path.join(tmp_dir, PUBLIC_CTX_FILE_NAME)
@@ -1152,17 +1077,15 @@ def test_fhe_key_persistence_and_reload():
         if not os.path.exists(pub_file) or os.path.getsize(pub_file) == 0:
             return FAIL, f"Public context file {pub_file} was not created"
 
-        # 2. Encrypt test vector
         test_values = [42500.0, 18500.5, 99000.0]
         enc_vec = ts.ckks_vector(ctx1, test_values)
         ct_bytes = enc_vec.serialize()
 
-        # 3. Reload context from disk (simulating service restart)
+        # Reload context from disk to simulate a service restart
         ctx2, pub_bytes2 = load_or_create_ckks_context(tmp_dir)
         if not ctx2.is_private():
             return FAIL, "Reloaded context does not have private key"
 
-        # 4. Decrypt pre-restart ciphertext with reloaded context
         dec_vec = ts.ckks_vector_from(ctx2, ct_bytes)
         decrypted = dec_vec.decrypt()
 
@@ -1177,9 +1100,7 @@ def test_fhe_key_persistence_and_reload():
 
 
 def test_fhe_corrupted_key_fails_safely():
-    """
-    Verify fail-safe behavior: corrupted key file raises RuntimeError and is NEVER overwritten.
-    """
+    """Verify corrupted key files raise RuntimeError and are never overwritten."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
         corrupted_data = b"CORRUPTED_KEY_DATA_CANNOT_BE_DECRYPTED_OR_DESERIALIZED"
@@ -1190,7 +1111,6 @@ def test_fhe_corrupted_key_fails_safely():
             load_or_create_ckks_context(tmp_dir)
             return FAIL, "Expected RuntimeError on corrupted key file, but call succeeded"
         except RuntimeError as exc:
-            # Verify the corrupted file was NOT overwritten
             with open(key_file, "rb") as f:
                 content_after = f.read()
             if content_after != corrupted_data:
@@ -1201,13 +1121,11 @@ def test_fhe_corrupted_key_fails_safely():
 
 
 def test_fhe_empty_key_fails_safely():
-    """
-    Verify fail-safe behavior: 0-byte key file raises RuntimeError and is NEVER overwritten.
-    """
+    """Verify 0-byte key files raise RuntimeError and are never overwritten."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
         with open(key_file, "wb") as f:
-            pass  # 0 bytes
+            pass
 
         try:
             load_or_create_ckks_context(tmp_dir)
@@ -1221,23 +1139,19 @@ def test_fhe_empty_key_fails_safely():
 
 
 def test_fhe_dpapi_protection_at_rest():
-    """
-    Verify that saved key file is DPAPI-protected (not plaintext serialized context).
-    """
+    """Verify persisted key files are encrypted at rest rather than plaintext TenSEAL bytes."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         ctx, _ = load_or_create_ckks_context(tmp_dir)
         key_file = os.path.join(tmp_dir, KEY_FILE_NAME)
         with open(key_file, "rb") as f:
             encrypted_bytes = f.read()
 
-        # The encrypted blob must NOT deserialize directly as a TenSEAL context
         try:
             ts.context_from(encrypted_bytes)
             return FAIL, "Key file was stored as plaintext serialized context, not DPAPI encrypted"
         except Exception:
-            pass  # Expected: raw encrypted blob is not a valid TenSEAL context
+            pass  # Expected: protected blob cannot deserialize directly as TenSEAL context
 
-        # DPAPI unprotect must succeed and produce a valid private context
         raw_decrypted = dpapi_unprotect(encrypted_bytes)
         restored_ctx = ts.context_from(raw_decrypted)
         if not restored_ctx.is_private():
@@ -1387,10 +1301,6 @@ def test_fhe_existing_key_preserved_despite_tmp():
 
         return PASS, "Existing valid key preserved verbatim and decrypted prior ciphertext"
 
-
-# ---------------------------------------------------------------------------
-# Test runner
-# ---------------------------------------------------------------------------
 
 def main():
     print()

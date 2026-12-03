@@ -38,7 +38,6 @@ from trusted.key_manager import (
 
 getcontext().prec = 50
 
-# Service URLs
 CLOUD_URL = "http://127.0.0.1:5000"
 FHE_SERVICE_URL = "http://127.0.0.1:5002"
 
@@ -48,10 +47,7 @@ AUTH_HEADERS = {
     "Content-Type": "application/json",
 }
 
-# ---------------------------------------------------------------------------
-# Windows Process Memory Measurement via Win32 API
-# ---------------------------------------------------------------------------
-
+# Win32 API structs for measuring local process working-set memory
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
     _fields_ = [
         ("cb", wintypes.DWORD),
@@ -99,10 +95,6 @@ def get_docker_container_memory(container_name: str = "fhe-cloud-container") -> 
         return "N/A"
 
 
-# ---------------------------------------------------------------------------
-# Database Utilities
-# ---------------------------------------------------------------------------
-
 def get_db_connection(dbname: str):
     """Connect strictly to the specified research database."""
     if dbname.strip().lower() == "capstone":
@@ -118,10 +110,7 @@ def get_db_connection(dbname: str):
 
 
 def fetch_loan_data(dbname: str, status: str):
-    """
-    Fetch loan amounts, balances, and interest rates.
-    Returns (amounts, balances, rates) as lists of Decimals.
-    """
+    """Fetch loan amounts, balances, and interest rates as Decimal lists."""
     with get_db_connection(dbname) as conn:
         with conn.cursor() as cur:
             if status == "all":
@@ -155,14 +144,10 @@ def compute_plaintext_ground_truth(amounts, balances, rates):
         weighted_sum = sum((r * b for r, b in zip(rates, balances)), Decimal(0))
         weighted_avg_rate = weighted_sum / total_balance
     else:
-        weighted_avg_rate = None  # Undefined (division by zero)
+        weighted_avg_rate = None
 
     return avg_loan_amount, total_balance, weighted_avg_rate
 
-
-# ---------------------------------------------------------------------------
-# FHE Microservice Pipeline Calls with Detailed Timing & Byte Accounting
-# ---------------------------------------------------------------------------
 
 def get_public_context():
     resp = requests.get(f"{FHE_SERVICE_URL}/fhe/public-context", timeout=30)
@@ -277,7 +262,7 @@ def run_fhe_trial(
     """
     total_start = time.perf_counter()
 
-    # Phase 1: Data retrieval from PostgreSQL and float vector preparation
+    # Retrieve loan records from PostgreSQL and prepare chunk boundaries
     prep_start = time.perf_counter()
     amounts, balances, rates = fetch_loan_data(dbname, status)
     if operation == "average_loan_amount":
@@ -297,7 +282,6 @@ def run_fhe_trial(
         raise ValueError(f"Unknown operation: {operation}")
     time_data_prep = time.perf_counter() - prep_start
 
-    # Execution branches
     if operation in ("average_loan_amount", "total_balance"):
         uploaded_ids: list[str] = []
         input_bytes = 0
@@ -380,10 +364,6 @@ def run_fhe_trial(
     return metrics
 
 
-# ---------------------------------------------------------------------------
-# Main Evaluation Suite
-# ---------------------------------------------------------------------------
-
 def run_evaluation(
     dbname: str,
     dataset_size: int,
@@ -395,17 +375,14 @@ def run_evaluation(
     print(f"  FHE RESEARCH EVALUATION: DATABASE '{dbname}' (N = {dataset_size})")
     print("=" * 80)
 
-    # 1. Fetch public context
     public_context, pub_ctx_bytes = get_public_context()
     print(f"[*] Public context size: {pub_ctx_bytes:,} bytes")
 
-    # Initial memory
     fhe_mem = get_current_process_memory_mb()
     docker_mem = get_docker_container_memory()
     print(f"[*] Benchmark Process Working Set: {fhe_mem} MB")
     print(f"[*] Docker Cloud Memory: {docker_mem}")
 
-    # 2. Ground Truth Verification
     filters = ["active", "all", "closed"]
     ground_truth = {}
     print("\n--- STEP 1: Plaintext Ground Truth ---")
@@ -427,7 +404,7 @@ def run_evaluation(
         print(f"  Total Balance:          ${tot_bal:.2f} (Display: ${round(tot_bal, 2):,.2f})")
         print(f"  Weighted Interest Rate: {w_str} (Display: {f'{round(w_rate, 4):.4f}%' if w_rate else 'Undefined'})")
 
-    # 3. Initial Smoke Test (Single pass across key combinations)
+    # Single-pass smoke verification across key combinations
     print("\n--- STEP 2: Initial Verification Test ---")
     smoke_checks = [
         ("average_loan_amount", "active", 2),
@@ -455,7 +432,6 @@ def run_evaluation(
             print(f"  [Smoke Test] {op} on {flt}: FHE={res:.6f} | AbsErr={float(err):.4e} | TotalTime={m['time_total_ms']:.1f}ms | Correct: {rounded_ok}")
             assert rounded_ok, f"Smoke test failed for {op} on {flt}"
 
-    # 4. Repeated Trials
     print(f"\n--- STEP 3: Executing {num_trials} Repeated Trials per Valid Combination ---")
     operations = [
         ("average_loan_amount", ["active", "all", "closed"], 2),
@@ -528,7 +504,6 @@ def run_evaluation(
                     f"Total={m['time_total_ms']:.1f}ms | Correct: {rounds_correct}"
                 )
 
-    # 5. Append or write to CSV
     file_exists = os.path.exists(csv_filename)
     fieldnames = [
         "trial_id", "dataset_seed", "dataset_size", "database_name",
@@ -550,7 +525,6 @@ def run_evaluation(
 
     print(f"\n[+] Results successfully written to '{csv_filename}'.")
 
-    # 6. Statistical Summary
     print("\n--- STEP 4: Statistical and Performance Summary ---")
     grouped = defaultdict(list)
     for row in trials_data:
