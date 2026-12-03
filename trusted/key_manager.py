@@ -126,34 +126,58 @@ def dpapi_unprotect(data: bytes) -> bytes:
 # File Permissions and Security Helpers
 # ---------------------------------------------------------------------------
 
-def set_restrictive_permissions(filepath: str) -> None:
+def set_restrictive_permissions(
+    filepath: str,
+    preserve_inheritance: bool = False,
+) -> None:
     """
-    Apply restrictive permissions to a file so only the current user can access it.
-    On Windows, uses icacls to reset inheritance and grant (R,W) only to %USERNAME%.
+    Apply restrictive permissions to a file or directory so only the current user can access it.
+    On Windows, uses icacls to reset inheritance (unless preserve_inheritance=True)
+    and grant (R,W,D) only to %USERNAME%.
+    Delete (D) is required alongside Read/Write for Windows atomic os.replace() and cleanup.
+    Raises RuntimeError if restrictive permissions cannot be enforced.
     """
-    try:
-        os.chmod(filepath, 0o600)
-    except Exception:
-        pass
-
     if sys.platform == "win32":
+        try:
+            os.chmod(filepath, 0o600)
+        except OSError:
+            pass
+
         username = os.environ.get("USERNAME")
-        if username:
-            try:
-                subprocess.run(
-                    [
-                        "icacls",
-                        filepath,
-                        "/inheritance:r",
-                        "/grant:r",
-                        f"{username}:(R,W)",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            except Exception:
-                pass
+        if not username:
+            raise RuntimeError(
+                f"Cannot enforce restrictive Windows ACLs on '{filepath}': USERNAME is not set."
+            )
+
+        cmd = ["icacls", filepath]
+        if not preserve_inheritance:
+            cmd.append("/inheritance:r")
+        cmd.extend(["/grant:r", f"{username}:(R,W,D)"])
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"Failed to execute icacls for '{filepath}': {exc}"
+            ) from exc
+
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+            raise RuntimeError(
+                f"Failed to apply restrictive Windows ACLs to '{filepath}': {detail}"
+            )
+    else:
+        mode = 0o700 if os.path.isdir(filepath) else 0o600
+        try:
+            os.chmod(filepath, mode)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to apply restrictive POSIX permissions ({oct(mode)}) to '{filepath}': {exc}"
+            ) from exc
 
 
 def ensure_key_directory(key_dir: str) -> None:
@@ -161,6 +185,36 @@ def ensure_key_directory(key_dir: str) -> None:
     if not os.path.exists(key_dir):
         os.makedirs(key_dir, exist_ok=True)
         set_restrictive_permissions(key_dir)
+
+
+def _atomic_write_file(
+    target_path: str,
+    content: bytes,
+    restrict_acl: bool = True,
+) -> None:
+    """
+    Atomically write bytes to target_path via a sibling .tmp file.
+    When restrict_acl=True, creates and locks down .tmp (with (R,W,D) / 0o600)
+    BEFORE writing sensitive bytes so secrets are never exposed on disk prior
+    to os.replace(), while preserving Delete (D) for atomic replacement.
+    """
+    tmp_path = target_path + ".tmp"
+
+    if restrict_acl:
+        if not os.path.exists(tmp_path):
+            with open(tmp_path, "wb"):
+                pass
+        set_restrictive_permissions(tmp_path)
+        if os.path.exists(target_path):
+            set_restrictive_permissions(target_path)
+
+    with open(tmp_path, "wb") as f:
+        f.write(content)
+
+    os.replace(tmp_path, target_path)
+
+    if restrict_acl:
+        set_restrictive_permissions(target_path)
 
 
 # ---------------------------------------------------------------------------
@@ -250,33 +304,30 @@ def load_or_create_ckks_context(
                 save_galois_keys=True,
                 save_relin_keys=True,
             )
-            with open(public_path, "wb") as f:
-                f.write(public_bytes)
+            _atomic_write_file(public_path, public_bytes, restrict_acl=False)
 
         return context, public_bytes
 
     else:
         # Case 2: Initial setup — generate fresh keys and save securely
+        # If recovering from an interrupted initial setup, upgrade dir ACL to (R,W,D)
+        # without re-stripping inheritance across unrelated children.
+        if os.path.exists(key_path + ".tmp"):
+            set_restrictive_permissions(target_dir, preserve_inheritance=True)
+
         context = _build_fresh_ckks_context()
         serialized_private = context.serialize(save_secret_key=True)
         encrypted_blob = dpapi_protect(serialized_private)
 
         # Atomic write to prevent partial corruption
-        tmp_key_path = key_path + ".tmp"
-        with open(tmp_key_path, "wb") as f:
-            f.write(encrypted_blob)
-        set_restrictive_permissions(tmp_key_path)
-        os.replace(tmp_key_path, key_path)
+        _atomic_write_file(key_path, encrypted_blob, restrict_acl=True)
 
         public_bytes = context.serialize(
             save_secret_key=False,
             save_galois_keys=True,
             save_relin_keys=True,
         )
-        tmp_pub_path = public_path + ".tmp"
-        with open(tmp_pub_path, "wb") as f:
-            f.write(public_bytes)
-        os.replace(tmp_pub_path, public_path)
+        _atomic_write_file(public_path, public_bytes, restrict_acl=False)
 
         return context, public_bytes
 
@@ -314,11 +365,7 @@ def get_or_create_auth_token(key_dir: str | None = None) -> str:
 
     # Generate a cryptographically secure 256-bit random token
     new_token = secrets.token_hex(32)
-    tmp_path = token_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        f.write(new_token)
-    set_restrictive_permissions(tmp_path)
-    os.replace(tmp_path, token_path)
+    _atomic_write_file(token_path, new_token.encode("utf-8"), restrict_acl=True)
 
     return new_token
 
